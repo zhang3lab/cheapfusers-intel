@@ -1,0 +1,7 @@
+[submodule "third_party/cheapattention-intel"]
+	path = third_party/cheapattention-intel
+	url = https://github.com/zhang3lab/cheapattention-intel.git
+[submodule "third_party/oneDNN"]
+	path = third_party/oneDNN
+	url = https://github.com/zhang3lab/oneDNN.git
+	branch = release/cinfba-gemmstone-rc1
