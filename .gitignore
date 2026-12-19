@@ -1,0 +1,18 @@
+# Build outputs
+/build/
+/rt/build/
+/out/
+/outputs/
+*.o
+*.so
+*.spv
+
+# Runtime / test artifacts
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local model/fixture data, if someone links or copies it here
+/fixtures/
+/models/
