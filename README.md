@@ -31,7 +31,8 @@ cheapfusers-intel/
 │   └── run_t2va_sglang.sh    SGLang T2VA 5 s sample
 └── third_party/
     ├── oneDNN/               release/cinfba-gemmstone-rc1 (ZE + gemmstone)
-    └── cheapattention-intel/ Xe-HPG nGEN attention generator and binaries
+    ├── cheapattention-intel/ Xe-HPG nGEN attention generator and binaries
+    └── cinfba/               host-side scheme-B record layout header
 ```
 
 `rt/README.md` is the full engineering reference (architecture, environment
@@ -245,6 +246,8 @@ or `pad` for the fallback; the default is D64.
 - `third_party/cheapattention-intel` — the Xe-HPG nGEN attention generator and
   prebuilt D128/D64 binaries; nGEN is vendored under its `third_party/ngen`
   (MIT), see its `README.md` and `TODO.md`.
+- `third_party/cinfba` — the host-side scheme-B 12-bit record layout header
+  shared by the runtime weight encoder and oneDNN's gemmstone decoder.
 
 These submodules retain their own licenses. No top-level license has been
 selected for the runtime sources in this snapshot.
