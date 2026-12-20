@@ -1,5 +1,7 @@
 # cheapfusers-intel
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 A pure C++ / Level Zero runtime for **MiniMax-H3 FL2VA** on Intel **Xe-HPG**
 (tested on Arc A750): the 50-layer denoiser, the visual VAE decoder, the
 audio-VAE decoder, and the SGLang T2VA / I2VA sample paths.
