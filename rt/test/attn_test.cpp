@@ -35,9 +35,7 @@ static std::vector<uint8_t> slurp(const std::string &p) {
 
 int main(int argc, char **argv) {
     std::string ref = argc > 1 ? argv[1] : "/tmp/attnref";
-    std::string bins = getenv("ATTN_BINS")
-            ? getenv("ATTN_BINS")
-            : "../third_party/cheapattention-intel/xe_hpg/out";
+    std::string bins = "/mnt/dache/cheapattention-intel-xe_hpg/prod/out";
     int S = 2048;
     std::string ck = "uc";
     std::string kernels = "build/kernels";

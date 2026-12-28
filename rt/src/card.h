@@ -10,6 +10,7 @@
 #include "gemm.h"
 #include "l0.h"
 #include "real.h"
+#include "h3_lora.h"
 #include "weights.h"
 
 // Host-staged A2A: where each (source, destination, head) slice lives in the
@@ -25,7 +26,7 @@ struct A2A {
     size_t max_bytes = 0;
 };
 A2A make_a2a(const Shapes &s);
-size_t fixed_device_bytes(const Shapes &s, bool dst_bf16 = false, bool h3 = false);
+size_t fixed_device_bytes(const Shapes &s, bool dst_bf16 = false);
 
 // record of one op interval, per card
 struct OpRec {
@@ -68,7 +69,7 @@ struct RealWeights;
 
 struct Shared {
     Ze *z = nullptr;
-    const float *real_tab = nullptr;   // [layers][6][9][d] host tables of this step
+    const float *real_tab = nullptr;   // [layers][6][12][d] host tables of this step
     const float *real_ntab = nullptr;  // [2][9][d] norm_out modulation
     // TODO_13 GPU decode-to-table: active-row cinfba package of this step.
     const uint32_t *real_pkg_rec = nullptr;  // [layers][6][TR][R][3]
@@ -84,6 +85,7 @@ struct Shared {
     Reservoir *w = nullptr;
     const RealCase *rc = nullptr;         // real mode only
     const RealWeights *real_w = nullptr;  // real mode only
+    const H3LoraAdapter *lora = nullptr;    // optional real-mode LoRA plan
     const A2A *a2a = nullptr;
     std::vector<Buf *> host_send;   // per card pinned staging
     const WLayout *wlayout = nullptr;
@@ -128,18 +130,10 @@ public:
     void init(Shared &sh, int c);
     void warm_cache();
     void shutdown();
-    void run(int steps, int layers, int warmup);
     // `rd` holds ~200 MB of device + pinned buffers per card; it used to be
     // leaked, i.e. still allocated when Ze::shutdown() destroyed the context
     // (~1 P=1 run in 10 then died in teardown).
     ~CardRun() { delete rd; }
-
-    // diagnostics
-    void upload_input();
-    void download_output(std::vector<uint16_t> &out);
-    void dump_planes(const std::string &dir, const char *tag);
-    void dump_o(const std::string &dir);
-    void dump_bf16(const std::string &path, const void *dev, size_t bytes);
 
     // ---- real-input (fl2va ladder) path ----
     struct RealDev {
@@ -207,16 +201,13 @@ public:
     // RT_QKV_HIST into <dir>/qkv_hist_c<k>.npy and qkv_esc_c<k>.npy
     void write_qkv_hist(const std::string &dir);
 
-    // op-level pieces, also used by main's --dump-planes diagnostics
+    // op-level pieces shared by the real layer pipeline
     void pack_a2a();
     // `pad_keys` are the zeroed tail rows (real mode only): attn_combine
     // subtracts their exact softmax-denominator contribution.
     void attention(int pad_keys = 0, int blocks = 0, int tiles = 0);
     void fetch_weights(int l);
     void gemm_qkv(void *in = nullptr);
-    void norm_ada(Buf &dst, Buf &src, int which);
-    void res_gate(Buf &dst_res, Buf &delta, int which);
-    void qk_norm_rope();
     void d2h_qkv(int layer = 0);
     void h2d_qkv(int layer = 0);
 
@@ -246,7 +237,6 @@ private:
 
     void alloc_bufs();
     void load_kernels();
-    void layer(int l);
     void a2a_o();
     void o_d2h_head(int hl);
     bool o_overlap() const;
@@ -254,9 +244,7 @@ private:
     void ffn(void *in = nullptr, void *out = nullptr, int nrows = 0);
     void cast(void *dst_bf16, const void *src_f32, size_t nvalues);
     void copy_from_cache(size_t off, void *dst, size_t bytes);
-    void prefetch_into(int layer, int buf);
-    void wait_prefetch();
-    Buf &w_active() { return w_buf_ ? w_scratch2_ : w_scratch_; }
+    Buf &w_active() { return w_scratch_; }
     void copy_to_cache(size_t off, const void *src, size_t bytes);
     void dbgbf(const char *what, const void *dev, size_t nvals);
     void dbgf32(const char *what, const void *dev, size_t nvals);
@@ -270,11 +258,20 @@ private:
     Buf q_planes_, k_planes_, v_planes_, o_planes_;
     Buf attn_state_, attn_ml_, attn_den_;
     Buf send_dev_;
-    Buf ada_;          // [6][d] f32: a_msa, b_msa, gate_msa, a_mlp, b_mlp, gate_mlp
-    Buf qkw_;          // [2][dh] f32: norm_q / norm_k weights
     Buf rope_c_, rope_s_;   // [S][2*3*rope_freq_dim] f32: 3-axis RoPE cos/sin
-    bool h3_ = false;
-    int h3_rope_dim_ = 0;
+
+    // ---- LoRA side branch --------------------------------------------------
+    Buf lora_factors_;          // device copy of the current upload slot
+    Buf lora_pin_;              // pinned host staging for that slot
+    Buf lora_delta_;            // [lora_chunk][max_out_rows] f32
+    Buf lora_hidden_;           // [lora_chunk][max_rank] bf16/f32
+    Buf lora_x_f32_;            // [lora_chunk][max_in] f32, only for F32 compute
+    int lora_slot_ = -1;
+    int lora_chunk_ = 512;
+    bool lora_refiner_ = false;
+    void lora_fetch_slot(int slot);
+    void lora_apply(H3LoraTargetKind kind, const void *x, int M, void *base,
+            int base_stride, bool base_bf16);
     bool hist_enabled_ = false;
     int hist_step_ = 0;
     int real_step_ = 0;
@@ -284,18 +281,17 @@ private:
     bool qkv_comp_ = true;        // default on; RT_QKV_CINFBA=0 / --no-qkv-cinfba disables
     int qkv_fixed_h_ = 0;         // RT_QKV_H: force one H (0 = use the 50x3 table)
     PinnedStage stage_;            // pinned staging ring for the weight fetch
-    Buf w_scratch_, w_scratch2_;   // double buffered when --overlap-fetch
-    int w_buf_ = 0;
-    bool prefetch_pending_ = false;
+    Buf w_scratch_;                // full resident layer stream
     std::vector<Buf> cache_;   // split into <=2 GiB pieces (driver per-alloc limit)
     bool x_is_input_ = true;
 
     // kernels
     Module pack_mod_;
-    Kernel kcast_, ksilu_, ksilu_b_, kunshard_, kq_, kk_, kv_, krms_, kres_, kqkr_;
+    Kernel kcast_, ksilu_, ksilu_b_, kunshard_, kq_, kk_, kv_;
     Kernel kqkr_rn_, krms_r_, kres_r_, krms_v_, kres_v_, ka_decode_, ka_encode_, kzero_, kbias_, kb2f_;
     Kernel khist_;
     Kernel kqkv_enc_, kqkv_dec_;
+    Kernel klora_add_bf16_, klora_add_f32_;
     Buf qkv_cnt_, qkv_cnt_h_;
     Attn attn_;
     Gemm gemm_;

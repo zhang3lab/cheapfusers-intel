@@ -22,15 +22,30 @@ bool Runner::init(Ze &z, Card &c, Gemm &g, const std::string &audio_dir, const c
     ze = &z;
     card = &c;
     gemm = &g;
-    if (lat_frames < 1 || lat_frames > kLatFrames)
-        die("audio: %d latent frames outside the 1..%d stage-buffer range", lat_frames, kLatFrames);
+    if (lat_frames < 1) die("audio: negative latent frame count");
     if (!W.load(audio_dir, err, lat_frames)) return false;
+    // Size the stage and alias-free buffers from the actual latent count.  The
+    // decoder output is lat_frames * 800 samples; earlier stages trade channels
+    // for length, so take the max C*L over every stage.
+    size_t work = size_t(nb) * size_t(kLatCh) * size_t(lat_frames);
+    work = std::max(work, size_t(nb) * size_t(W.dec_in.co) * size_t(lat_frames));
+    work = std::max(work, size_t(nb) * size_t(W.pre.co) * size_t(lat_frames));
+    int ch = W.pre.co, len = lat_frames;
+    for (int s = 0; s < kStages; ++s) {
+        const ConvT &u = W.ups[s];
+        const int Lout = (len - 1) * u.stride - 2 * u.pad + u.k;
+        ch = u.co;
+        len = Lout;
+        work = std::max(work, size_t(nb) * size_t(ch) * size_t(len));
+    }
+    buf_floats = work;
+    up_floats = 2 * work;
     wdev.dev_alloc(z, c.dev, W.arena.size() * 4, "audio_w");
     copy_h2d(c, wdev.p, W.arena.data(), W.arena.size() * 4);
     A.dev_alloc(z, c.dev, kABudget * 4, "audio_a");
     C.dev_alloc(z, c.dev, kCFloats * 4, "audio_c");
-    up.dev_alloc(z, c.dev, size_t(kUpFloats) * 4, "audio_up");
-    for (auto &x : b) x.dev_alloc(z, c.dev, size_t(kBufFloats) * 4, "audio_stage");
+    up.dev_alloc(z, c.dev, up_floats * 4, "audio_up");
+    for (auto &x : b) x.dev_alloc(z, c.dev, buf_floats * 4, "audio_stage");
     submit_wait(c);
 
     mod.load(z, c.dev, bins);
@@ -43,8 +58,8 @@ bool Runner::init(Ze &z, Card &c, Gemm &g, const std::string &audio_dir, const c
     k_scale = Kernel{mod.kernel("aud_scale")};
     k_copy = Kernel{mod.kernel("aud_copy")};
     logf("audio: %.1f MiB weights, stage buffers %.1f MiB, alias-free scratch %.1f MiB",
-         double(W.arena.size() * 4) / 1048576.0, double(kBufFloats) * 4 * 7 / 1048576.0,
-         double(kUpFloats) * 4 / 1048576.0);
+         double(W.arena.size() * 4) / 1048576.0, double(buf_floats) * 4 * 7 / 1048576.0,
+         double(up_floats) * 4 / 1048576.0);
     return true;
 }
 
@@ -144,7 +159,7 @@ void Runner::alias_free(const Snake &S, const char *tag, const float *x, float *
     alias_free_geom(kRatio, kFilterTaps, pad, pad_left, pad_right, dn_left);
     const int L2 = kRatio * L;
     float *u = static_cast<float *>(up.p);
-    if (size_t(nb) * C * L2 > size_t(kUpFloats)) die("audio: alias-free scratch too small");
+    if (size_t(nb) * C * L2 > up_floats) die("audio: alias-free scratch too small");
 
     k_ups.group_size(64);
     k_ups.arg_ptr(0, u);

@@ -31,14 +31,19 @@ public:
 
     // C[M,N] = A[M,K] bf16 * W(K,N) cinfba stream.  C is f32 by default;
     // RT_GEMM_DST=bf16 makes the kernel write bf16 straight into the consumer
-    // buffer (no cast kernel, half the intermediate traffic).  Returns after the
-    // GEMM has completed on the device.
-    void run(void *a_dev, void *w_dev, void *c_dev, int M, int K, int N, int dst_f32 = -1, int h = 0);
+    // buffer (no cast kernel, half the intermediate traffic).  `bias_dev`, when
+    // non-null, is an [N] bias in the destination dtype added by a oneDNN
+    // binary post-op (C = A*W + bias) inside the same GEMM kernel -- the same
+    // epilogue as run_plain, no extra pass over C.  Returns after the GEMM has
+    // completed on the device.
+    void run(void *a_dev, void *w_dev, void *c_dev, int M, int K, int N, int dst_f32 = -1,
+            int h = 0, void *bias_dev = nullptr);
     // Build the primitive for this shape without launching it.  The first GEMM
     // of a shape pays the oneDNN/gemmstone JIT cost (seconds for the prelude
     // projections); prewarm those shapes before step0 so the first step has the
-    // same GEMM setup state as the steady-state ones.
-    void prepare(int M, int K, int N, int dst_f32 = -1, int h = 0);
+    // same GEMM setup state as the steady-state ones.  `has_bias` mirrors
+    // bias_dev != nullptr on the corresponding run() call.
+    void prepare(int M, int K, int N, int dst_f32 = -1, int h = 0, bool has_bias = false);
 
     // Plain oneDNN matmul on the same ZE engine, no kernel override and no
     // scales: the prelude projections are not cinfba streams.  adt/wdt/cdt are

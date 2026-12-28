@@ -2,17 +2,18 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
-A pure C++ / Level Zero runtime for **MiniMax-H3 FL2VA** on Intel **Xe-HPG**
-(tested on Arc A750): the 50-layer denoiser, the visual VAE decoder, the
-audio-VAE decoder, and the SGLang T2VA / I2VA sample paths.
+A pure C++ / Level Zero runtime for **MiniMax-H3 FL2VA / Ref2VA** on Intel
+**Xe-HPG** (tested on Arc A750): the 50-layer denoiser, the Qwen3-VL prompt and
+reference encoder, the visual/audio VAE encoders and decoders, and the SGLang
+T2VA / I2VA / FL2VA / Ref2VA paths.
 
 The runtime keeps weights in host DRAM, streams cinfba-12 streams into a static
 per-card cache, runs host-staged Ulysses attention, and uses oneDNN/gemmstone
-for the GEMMs. Attention is the native Xe-HPG nGEN kernel; VAE and audio VAE
-run entirely in the same process.
+for the GEMMs. Attention is the native Xe-HPG nGEN kernel; input encoding, VAE
+decode, and audio VAE run entirely in the same process.
 
-This is a source release. Model weights, the T2VA/I2VA fixtures, and the
-optional precomputed weight/AdaLN packages are not included.
+This is a source release. Model weights, the fixtures, reference `.npy`
+tensors, and the optional precomputed packages are not included.
 
 ## Layout
 
@@ -26,11 +27,13 @@ cheapfusers-intel/
 │   ├── REAL_INPUT.md         checkpoint, ladder, SGLang case
 │   ├── PERF_*.md             VAE timing / D64-vs-D128 measurements
 │   ├── src/                  C++ runtime
-│   ├── kernels/              patch/VAE/audio OpenCL kernels
+│   ├── kernels/              patch/GQA/VAE/Qwen/audio OpenCL kernels
 │   ├── test/                 unit tests and reference tools
-│   ├── tools/                reference generation / comparison helpers
-│   ├── run.sh                synthetic ladder entry point
-│   └── run_t2va_sglang.sh    SGLang T2VA 5 s sample
+│   ├── tools/                media preprocess, reference and comparison helpers
+│   ├── run_encode_phase.sh   native Qwen3-VL + VAE input encode
+│   ├── run_t2va_sglang.sh    SGLang T2VA/FL2VA sample
+│   ├── run_ref2va_lineart.sh Ref2VA sample
+│   └── dump_*_packages.sh    v2 weight/AdaLN package generation
 └── third_party/
     ├── oneDNN/               release/cinfba-gemmstone-rc1 (ZE + gemmstone)
     ├── cheapattention-intel/ Xe-HPG nGEN attention generator and binaries
@@ -46,10 +49,12 @@ external; see [Runtime data](#runtime-data).
 - Linux with an Intel Xe-HPG GPU (Arc A750 is the tested part).
 - Intel oneAPI Base Toolkit for the Level Zero loader and `ocloc`
   (`source /opt/intel/oneapi/setvars.sh`).
-- C++17 compiler, CMake, Ninja, `zlib`.
-- Python 3 with NumPy for the reference/verification tools.
-- Model and fixtures: the MiniMaxAI/MiniMax-H3 FL2VA checkpoint
-  (`transformer/`, `vae/`, `audio_vae/`) and the `fixtures/h3/` case data.
+- C++17 compiler, CMake, Ninja, `zlib`, and ICU (`libicu-dev`).
+- Python 3 with NumPy for the reference/verification tools; FFmpeg for
+  `tools/h3_preprocess.py` media packs.
+- Model and fixtures: the MiniMaxAI/MiniMax-H3 FL2VA and Ref2VA checkpoints
+  (`transformer/`, `transformer_ref/`, `text_encoder/`, `vae/`, `audio_vae/`),
+  the Qwen3-VL weight package, and the case data.
 
 ## Build
 
@@ -73,7 +78,8 @@ source /opt/intel/oneapi/setvars.sh
    hook);
 2. runs the nGEN attention generator to produce `rt/build/den` (D128) and
    `rt/build/den64` (D64, the VAE default);
-3. compiles the OpenCL kernels with `ocloc` into `rt/build/kernels`;
+3. compiles the patch, GQA, Qwen, VAE, VAE-encoder, and audio OpenCL kernels
+   with `ocloc` into `rt/build/kernels`;
 4. builds `rt/build/rt`.
 
 Manual build is the same sequence:
@@ -104,23 +110,28 @@ nGEN:
 cd third_party/cheapattention-intel && ./build.sh
 ```
 
+The native Qwen3-VL path additionally loads `gqa_whole_def.bin` from the
+cheapattention release checkout (default
+`/mnt/dache/cheapattention-intel-xe_hpg/release/xe_hpg/out_gqa`); set
+`--qwen-gqa-bins <dir>` if that kernel lives elsewhere.
+
 ## Runtime data
 
 The following are not part of the repository:
 
-- MiniMax-H3 checkpoint directories `transformer/`, `vae/`, `audio_vae/`;
+- MiniMax-H3 checkpoint directories `transformer/`, `transformer_ref/`,
+  `text_encoder/`, `vae/`, `audio_vae/`;
+- the Qwen3-VL weight package (`out/qwen3vl_w.cinfba`);
 - the SGLang T2VA 5 s fixture (`case-T2VA-sglang-5s/`, including
-  `denoise_steps_37_b50/`), and the I2VA fixtures;
-- optional precomputed weight/AdaLN packages (`*.cinfba`).
+  `denoise_steps_37_b50/`), and the I2VA / Ref2VA fixtures;
+- optional LoRA adapters and precomputed weight/AdaLN packages (`*.cinfba`).
 
-The run script takes all paths as environment variables:
+The `run_t2va_sglang.sh` path is:
 
 ```bash
 cd rt
 MODEL=/path/to/MiniMax-H3/transformer \
-VAE_MODEL=/path/to/MiniMax-H3/vae \
-AUDIO_VAE_MODEL=/path/to/MiniMax-H3/audio_vae \
-FIXTURES=/path/to/fixtures \
+CASE=/path/to/case-T2VA-sglang-5s \
 OUT=/path/to/output \
   ./run_t2va_sglang.sh
 ```
@@ -130,35 +141,43 @@ Defaults used by the script (all overridable):
 | variable | default | meaning |
 |---|---|---|
 | `MODEL` | `/mnt/dache/models/MiniMax-H3/transformer` | denoiser checkpoint |
-| `VAE_MODEL` | `/mnt/dache/models/MiniMax-H3/vae` | visual VAE |
-| `AUDIO_VAE_MODEL` | `/mnt/dache/models/MiniMax-H3/audio_vae` | audio VAE |
-| `FIXTURES` | `<repo>/../fixtures` | fixture root |
-| `CASE` | `$FIXTURES/h3/case-T2VA-sglang-5s` | request/case fixture |
+| `MODEL_VARIANT` | `fl2va` | checkpoint variant |
+| `CASE` | `<repo>/fixtures/h3/case-T2VA-sglang-5s` | request/case fixture |
 | `STEPS_DIR` | `$CASE/denoise_steps_37_b50` | input ladder |
 | `CARDS` | `4` | A750 cards |
 | `NSTEPS` | `49` | denoising steps |
-| `WEIGHT_PKG` | empty | optional precomputed cinfba weight package |
-| `ADALN_PKG` | empty | optional precomputed AdaLN package |
+| `WEIGHT_PKG` | `<repo>/out/pkg_t2va_w.cinfba` | v2 cinfba weight package |
+| `ADALN_PKG` | `<repo>/out/pkg_t2va_a49.cinfba` | v2 AdaLN package |
 | `VAE_IMAGE` | `<repo>/out/vae_w16.bin` | f16/f32 VAE image cache |
+| `LORA` | empty | optional one-adapter LoRA path |
 
 The first `run_t2va_sglang.sh` run creates the 4.85 GB VAE weight image in
 `VAE_IMAGE`; subsequent runs load it. Set `VAE_IMAGE=` to disable the cache.
-The weight/AdaLN packages are optional: without them the runtime computes those
-tables on the fly, which is slower but functional.
+Set `WEIGHT_PKG=` / `ADALN_PKG=` to compute those tables on the fly instead of
+using the default package paths. See [Generating `WEIGHT_PKG` and
+`ADALN_PKG`](#generating-weight_pkg-and-adaln_pkg).
+
+The Ref2VA path uses `run_ref2va_lineart.sh` and the `transformer_ref/`
+checkpoint; the native prompt/reference encode path uses
+`run_encode_phase.sh`. Both are documented in `rt/README.md`.
 
 ### Generating `WEIGHT_PKG` and `ADALN_PKG`
 
 Both files are produced by `rt` itself with `--dump-weight-pkg` and
-`--dump-adaln-pkg`. `RT_ADALN_DUMP_ONLY=1` exits after the AdaLN phase, so the
-same command can create the packages without running any denoise steps. Run
-from `rt/` (the attention and kernel paths are relative to it).
+`--dump-adaln-pkg`. The current package format is v2: headers and sidecar
+`.manifest.json` files carry the checkpoint variant, composition, shared model
+tag, and per-package generation tag. `RT_ADALN_DUMP_ONLY=1` exits after the
+AdaLN phase, so the same command can create the packages without running any
+denoise steps. Run from `rt/` (the attention and kernel paths are relative to
+it). The wrappers `dump_t2va_packages.sh` and `dump_ref2va_packages.sh`
+automate the FL2VA and Ref2VA cases.
 
 Create the 26.92 GiB cinfba weight package from the checkpoint:
 
 ```bash
 cd rt
 RT_ADALN_DUMP_ONLY=1 ./build/rt --real --cards 4 \
-  --model /path/to/MiniMax-H3/transformer \
+  --model /path/to/MiniMax-H3/transformer --model-variant fl2va \
   --case /path/to/fixtures/h3/case-T2VA-sglang-5s \
   --steps-dir /path/to/fixtures/h3/case-T2VA-sglang-5s/denoise_steps_37_b50 \
   --resident 50 --blocks 50 --nsteps 2 --step 0 \
@@ -172,7 +191,7 @@ reservoir does not have to be encoded a second time):
 
 ```bash
 RT_ADALN_DUMP_ONLY=1 ./build/rt --real --cards 4 \
-  --model /path/to/MiniMax-H3/transformer \
+  --model /path/to/MiniMax-H3/transformer --model-variant fl2va \
   --case /path/to/fixtures/h3/case-T2VA-sglang-5s \
   --steps-dir /path/to/fixtures/h3/case-T2VA-sglang-5s/denoise_steps_37_b50 \
   --resident 50 --blocks 50 --nsteps 49 --step 0 \
@@ -195,12 +214,14 @@ Notes:
   generation builds that reservoir in host memory first, so allow enough RAM and
   disk. The AdaLN 97-slot T2VA package is **674 MiB**. The runtime refuses to
   build the reservoir if `MemAvailable` is too low.
-- `WEIGHT_PKG` is tied to checkpoint metadata, geometry, H and `--resident`
-  (the package stores these and validates them). `ADALN_PKG` additionally stores
-  and validates the timestep schedule; a package whose timesteps are a superset
-  of the run's is usable, otherwise regenerate it under the schedule you will
-  use. A checkpoint whose metadata is unchanged but whose weights were replaced
-  must also be re-encoded.
+- `WEIGHT_PKG` is tied to checkpoint metadata, variant, geometry, H and
+  `--resident` (the package stores these and validates them). When both a
+  weight package and an AdaLN package are supplied, their shared `model_tag`
+  must match. `ADALN_PKG` additionally stores and validates the timestep
+  schedule; a package whose timesteps are a superset of the run's is usable,
+  otherwise regenerate it under the schedule you will use. A checkpoint whose
+  metadata is unchanged but whose weights were replaced must also be re-encoded.
+- v1 packages are no longer readable; regenerate them with the current runtime.
 - The small `--nsteps 2` in the first command only keeps the AdaLN phase short.
   If you also want that 3-slot AdaLN package, add
   `--dump-adaln-pkg /path/to/out/pkg_t2va_a.cinfba` to the first command.
@@ -240,6 +261,16 @@ or `pad` for the fallback; the default is D64.
   D64/D128 VAE attention A/B.
 - [`rt/TODO_14_precomputed_cinfba_packages.md`](rt/TODO_14_precomputed_cinfba_packages.md) —
   precomputed package format and cache-warm path.
+- [`rt/TODO_19_package_generation_tags.md`](rt/TODO_19_package_generation_tags.md) —
+  v2 package identity, variant/composition, and manifest.
+- [`rt/TODO_20_self_contained_inputs.md`](rt/TODO_20_self_contained_inputs.md) —
+  native prompt/reference encoding, multi-reference layout, and multi-modal
+  inputs.
+- [`rt/QWEN3VL.md`](rt/QWEN3VL.md) — Qwen3-VL text/vision towers and the GQA
+  operator.
+- [`rt/INPUT_PACK.md`](rt/INPUT_PACK.md) and
+  [`rt/MEDIA_PACK.md`](rt/MEDIA_PACK.md) — input/media pack formats and the
+  preprocessor.
 
 ## Third-party
 
@@ -251,5 +282,5 @@ or `pad` for the fallback; the default is D64.
 - `third_party/cinfba` — the host-side scheme-B 12-bit record layout header
   shared by the runtime weight encoder and oneDNN's gemmstone decoder.
 
-These submodules retain their own licenses. No top-level license has been
-selected for the runtime sources in this snapshot.
+These submodules retain their own licenses. The runtime sources are released
+under the top-level [`LICENSE`](LICENSE) (MITNC-1.0).

@@ -5,14 +5,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <thread>
 #include <unordered_map>
 
+#include <unistd.h>
+
 #include "cinfba/cinfba_schemeB.hpp"
+#include "h3_input_pack.h"
 #include "l0.h"
+#include "torch_rng.h"
 
 static const char *TAG = "real";
 
@@ -75,8 +81,160 @@ std::vector<std::string> RealWeights::refiner_names(int l) const {
     return idx.with_prefix("token_refiner.refiner_blocks." + std::to_string(l) + ".");
 }
 
-bool RealWeights::load(const std::string &model_dir, std::string &err) {
-    if (!idx.load(model_dir + "/diffusion_pytorch_model.safetensors.index.json", err)) return false;
+namespace {
+
+std::string lower_ascii(std::string s) {
+    for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool normalize_variant(const std::string &in, std::string &out) {
+    const std::string v = lower_ascii(in);
+    if (v == "fl2va") { out = "fl2va"; return true; }
+    if (v == "ref2va") { out = "ref2va"; return true; }
+    return false;
+}
+
+std::string strip_trailing_slashes(std::string s) {
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+
+std::string path_basename(const std::string &path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string path_parent(const std::string &path) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return path.substr(0, slash);
+}
+
+bool readable_file(const std::string &path) {
+    return ::access(path.c_str(), R_OK) == 0;
+}
+
+// Return false only on a hard metadata error; `found=false` means no authoritative
+// variant metadata was available.
+bool probe_variant(const std::string &model_dir, std::string &variant, std::string &source,
+        bool &found, std::string &err) {
+    found = false;
+    // Optional per-model sidecar, e.g. {"variant":"ref2va"}.  This is useful for
+    // merged/renamed checkpoints whose path no longer identifies the partition.
+    const std::string sidecar = model_dir + "/h3_variant.json";
+    if (readable_file(sidecar)) {
+        std::string val;
+        bool have = false;
+        std::string jerr;
+        if (!json_file_get_string(sidecar, "variant", val, have, jerr) ||
+            (!have && !json_file_get_string(sidecar, "partition", val, have, jerr))) {
+            err = "h3_variant.json: " + jerr;
+            return false;
+        }
+        if (!have) {
+            err = "h3_variant.json: no \"variant\" or \"partition\" string";
+            return false;
+        }
+        if (!normalize_variant(val, variant)) {
+            err = "h3_variant.json: unknown variant \"" + val + "\"";
+            return false;
+        }
+        source = "h3_variant.json";
+        found = true;
+        return true;
+    }
+
+    const std::string parent = path_parent(model_dir);
+    const std::string index = parent + "/model_index.json";
+    if (readable_file(index)) {
+        std::string val;
+        bool have = false;
+        std::string jerr;
+        if (!json_file_get_string(index, "_minimax_h3.partition", val, have, jerr)) {
+            err = "model_index.json: " + jerr;
+            return false;
+        }
+        if (have) {
+            if (!normalize_variant(val, variant)) {
+                err = "model_index.json: unknown partition \"" + val + "\"";
+                return false;
+            }
+            source = "model_index.json:_minimax_h3.partition";
+            found = true;
+            return true;
+        }
+        // The top-level Diffusers pipeline has both entries and no partition
+        // field.  The entry name is the model-card convention: `transformer_ref`
+        // is the Ref2VA specialist, `transformer` is the FL2VA one.
+        const std::string base = path_basename(model_dir);
+        std::string kind;
+        bool has_ref = false;
+        if (!json_file_get_kind(index, "transformer_ref", kind, has_ref, jerr)) {
+            err = "model_index.json: " + jerr;
+            return false;
+        }
+        if (has_ref && base == "transformer_ref") {
+            variant = "ref2va";
+            source = "model_index.json:transformer_ref";
+            found = true;
+            return true;
+        }
+        bool has_plain = false;
+        if (base == "transformer") {
+            if (!json_file_get_kind(index, "transformer", kind, has_plain, jerr)) {
+                err = "model_index.json: " + jerr;
+                return false;
+            }
+            if (has_ref && has_plain) {
+                variant = "fl2va";
+                source = "model_index.json:transformer (with transformer_ref)";
+                found = true;
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool RealWeights::load(const std::string &model_dir, const std::string &variant_request,
+        std::string &err) {
+    const std::string dir = strip_trailing_slashes(model_dir);
+    std::string detected, detected_source;
+    bool detected_found = false;
+    if (!probe_variant(dir, detected, detected_source, detected_found, err)) return false;
+    const std::string req = lower_ascii(variant_request.empty() ? "auto" : variant_request);
+    if (req != "auto") {
+        std::string explicit_variant;
+        if (!normalize_variant(req, explicit_variant)) {
+            err = "unknown --model-variant \"" + variant_request +
+                  "\" (expected auto, fl2va or ref2va)";
+            return false;
+        }
+        if (detected_found && detected != explicit_variant) {
+            err = "model-variant mismatch: --model-variant " + explicit_variant +
+                  " but " + detected_source + " says " + detected;
+            return false;
+        }
+        variant = explicit_variant;
+        variant_source = detected_found ? ("--model-variant (matches " + detected_source + ")")
+                                        : "--model-variant (no independent metadata)";
+    } else {
+        if (!detected_found) {
+            err = "cannot infer the H3 model variant from " + dir +
+                  " (no h3_variant.json and no model_index.json partition); "
+                  "pass --model-variant fl2va|ref2va";
+            return false;
+        }
+        variant = detected;
+        variant_source = detected_source;
+    }
+    this->model_dir = dir;
+    logf("%s: model variant %s (%s)", TAG, variant.c_str(), variant_source.c_str());
+    if (!idx.load(dir + "/diffusion_pytorch_model.safetensors.index.json", err)) return false;
     // one mmap per shard, kept for the whole run: the encoder reads them layer by layer
     std::vector<std::string> shard_names;
     for (auto &kv : idx.map)
@@ -486,8 +644,134 @@ void real_encode_refiner(uint8_t *dst, const Shapes &s, const WLayout &L, int la
 // ---------------------------------------------------------------------------
 // case fixtures
 // ---------------------------------------------------------------------------
+static bool compute_case_S(const Config &cfg, int S_real, int &S, std::string &err) {
+    if (getenv("RT_S_POW2")) {           // A/B against pre-2026-12-11 artifacts only
+        int tiles = 1;
+        while (tiles * 32 < S_real) tiles <<= 1;
+        S = tiles * 32;
+    } else {
+        S = ((S_real + 127) / 128) * 128;
+    }
+    if (S < S_real || S % 128 || (S / 32) % std::max(1, cfg.attn_segments)) {
+        err = "padded S does not fit the attention split";
+        return false;
+    }
+    return true;
+}
+
+static void build_rope_tables(const RealDims &dims, int S_real, int S, const double *pos,
+                              std::vector<float> &rope_c, std::vector<float> &rope_s) {
+    const int F = dims.rope_freq, R = dims.rope_dim;
+    std::vector<float> inv(F);
+    for (int i = 0; i < F; ++i)
+        inv[i] = 1.0f / std::pow(dims.rope_theta, float(2 * i) / float(2 * F));
+    rope_c.assign(size_t(S) * R, 0.0f);
+    rope_s.assign(size_t(S) * R, 0.0f);
+    for (int r = 0; r < S_real; ++r) {
+        const double *p = pos + size_t(r) * 3;
+        float ang[3 * F];
+        for (int ax = 0; ax < 3; ++ax)
+            for (int i = 0; i < F; ++i) ang[ax * F + i] = float(p[ax]) * inv[i];
+        for (int j = 0; j < R; ++j) {
+            const int jj = j % (3 * F);
+            rope_c[size_t(r) * R + j] = std::cos(ang[jj]);
+            rope_s[size_t(r) * R + j] = std::sin(ang[jj]);
+        }
+    }
+    // padding rows repeat row 0 so the table stays finite
+    for (int r = S_real; r < S; ++r)
+        for (int j = 0; j < R; ++j) {
+            rope_c[size_t(r) * R + j] = rope_c[j];
+            rope_s[size_t(r) * R + j] = rope_s[j];
+        }
+}
+
+// P1 input pack: clean reference latents/audio + target geometry + sampling
+// parameters.  The packed layout, the two schedules and the initial noise are
+// constructed here natively.
+static bool load_input_pack_case(const Config &cfg, const RealWeights &w, RealCase &rc,
+                                 std::string &err) {
+    h3::InputPack pack;
+    if (!h3::load_input_pack(cfg.real_case, pack, err)) return false;
+    RealCase base;
+    base.dims = w.dims;
+    if (pack.prompt_embeds.size() != size_t(pack.text_tokens) * w.dims.text_dim) {
+        err = "input pack: prompt embedding width does not match the checkpoint";
+        return false;
+    }
+    base.n_text = pack.text_tokens;
+    base.prompt = pack.prompt_embeds;
+
+    h3::Layout layout;
+    if (!h3::build_layout_from_pack(pack, layout, err)) return false;
+
+    base.input_pack = true;
+    base.S_real = layout.S_real;
+    if (!compute_case_S(cfg, base.S_real, base.S, err)) return false;
+    base.tags.assign(layout.tags.begin(), layout.tags.end());
+    base.video_of.assign(size_t(base.S), -1);
+    base.audio_of.assign(size_t(base.S), -1);
+    for (int r = 0; r < layout.S_real; ++r) {
+        base.video_of[size_t(r)] = layout.video_of[size_t(r)];
+        base.audio_of[size_t(r)] = layout.audio_of[size_t(r)];
+    }
+    base.n_cond = layout.n_cond_video;
+    base.n_audio_cond = layout.n_cond_audio;
+    base.n_video = layout.n_video;
+    base.n_audio = layout.n_audio;
+    base.target_latent_t = pack.target_latent_t;
+    base.target_latent_h = pack.target_latent_h;
+    base.target_latent_w = pack.target_latent_w;
+    base.target_audio_t = pack.target_audio_t;
+    base.rows_per_frame = (base.target_latent_h / 2) * (base.target_latent_w / 2);
+    base.target_video_start = layout.target_video_start;
+    base.target_audio_start = layout.target_audio_start;
+    base.video_runs = layout.video_runs;
+    base.audio_runs = layout.audio_runs;
+    base.audio_start = layout.target_audio_start;
+    base.video_start = layout.target_video_start;
+    build_rope_tables(w.dims, base.S_real, base.S, layout.positions.data(), base.rope_c,
+                      base.rope_s);
+
+    h3::generate_schedule(pack.num_inference_steps, pack.flow_shift, base.sig_v, base.ts_v);
+    h3::generate_schedule(pack.num_inference_steps, pack.audio_flow_shift, base.sig_a,
+                          base.ts_a);
+    if (base.ts_v.empty() || base.ts_v.size() != base.ts_a.size() ||
+        base.sig_v.size() != base.ts_v.size() + 1 ||
+        base.sig_a.size() != base.ts_a.size() + 1) {
+        err = "input pack: schedule geometry mismatch";
+        return false;
+    }
+    base.cond_video_aug = float(pack.imgvid_cond_noise_aug);
+    base.cond_audio_aug = float(pack.audio_cond_noise_aug);
+
+    std::vector<float> xv, av;
+    if (!h3::build_initial_noise(pack, layout, 1, 2, 2, w.dims.patch, xv, av, err,
+                                 cfg.noise_policy))
+        return false;
+    base.x_video = std::move(xv);
+    base.a_audio = std::move(av);
+    base.adaln_idx.assign(size_t(base.S), 0);
+    base.ts_idx.assign(size_t(base.S_real), 0);
+    rc = std::move(base);
+    if (cfg.noise_policy != "auto")
+        logf("%s: input pack noise policy: %s", TAG, cfg.noise_policy.c_str());
+    logf("%s: input pack: %d rows (%d text, %d cond video, %d cond audio, %d target audio, "
+         "%d target video), %zu schedule steps, seed %d, noise policy %s",
+         TAG, rc.S_real, rc.n_text, rc.n_cond, rc.n_audio_cond, rc.n_audio - rc.n_audio_cond,
+         rc.n_video - rc.n_cond, rc.ts_v.size(), pack.seed, cfg.noise_policy.c_str());
+    return true;
+}
+
 bool RealCase::load(const Config &cfg, const RealWeights &w, std::string &err) {
     dims = w.dims;
+    {
+        std::ifstream probe(cfg.real_case + "/pack.json", std::ios::binary);
+        if (probe.good()) {
+            probe.close();
+            return load_input_pack_case(cfg, w, *this, err);
+        }
+    }
     const std::string dir = cfg.real_case;
     const std::string ladder = cfg.real_steps_dir.empty() ? dir + "/denoise_steps_57_b50_cuda_ladder" : cfg.real_steps_dir;
 
@@ -537,6 +821,25 @@ bool RealCase::load(const Config &cfg, const RealWeights &w, std::string &err) {
         return false;
     }
     rows_per_frame = 1008;     // packed rows per latent frame (48x84 / 2x2)
+    input_pack = false;
+    n_audio_cond = 0;
+    target_latent_h = 48;
+    target_latent_w = 84;
+    target_audio_t = n_audio / 2;
+    if (n_audio % 2 || (n_video - n_cond) % rows_per_frame) {
+        err = "fixture layout has non-integral target latent geometry";
+        return false;
+    }
+    target_latent_t = (n_video - n_cond) / rows_per_frame;
+    target_video_start = video_start;
+    target_audio_start = audio_start;
+    cond_video_aug = dims.anchor_t;
+    cond_audio_aug = 1.0f;
+    video_runs.clear();
+    if (audio_start > n_text) video_runs.push_back({n_text, audio_start, 0});
+    video_runs.push_back({video_start, S_real, n_cond});
+    audio_runs.clear();
+    if (video_start > audio_start) audio_runs.push_back({audio_start, video_start, 0});
 
     // Padded length: the sequence is padded to the next 128 rows (61,039 -> 61,056 for
     // this case), not to the next power of two (65,536).  All the attention needs is
@@ -547,19 +850,7 @@ bool RealCase::load(const Config &cfg, const RealWeights &w, std::string &err) {
     // (TODO_07_attn_tile_dispatch.md).  That removes 4,480 padding rows from the
     // planes, the A2A, the packers and the GEMMs; RT_S_POW2=1 restores the old
     // padding for A/B against pre-2026-12-11 artifacts.
-    {
-        if (getenv("RT_S_POW2")) {           // A/B against pre-2026-12-11 artifacts only
-            int tiles = 1;
-            while (tiles * 32 < S_real) tiles <<= 1;
-            S = tiles * 32;
-        } else {
-            S = ((S_real + 127) / 128) * 128;
-        }
-        if (S < S_real || S % 128 || (S / 32) % std::max(1, cfg.attn_segments)) {
-            err = "padded S does not fit the attention split";
-            return false;
-        }
-    }
+    if (!compute_case_S(cfg, S_real, S, err)) return false;
 
     // position ids -> 3-axis rotary table [S][96]
     NpyArray pos;
@@ -568,31 +859,7 @@ bool RealCase::load(const Config &cfg, const RealWeights &w, std::string &err) {
         err = "position_ids shape/dtype";
         return false;
     }
-    {
-        const int F = dims.rope_freq, R = dims.rope_dim;
-        std::vector<float> inv(F);
-        for (int i = 0; i < F; ++i) inv[i] = 1.0f / std::pow(dims.rope_theta, float(2 * i) / float(2 * F));
-        rope_c.assign(size_t(S) * R, 0.0f);
-        rope_s.assign(size_t(S) * R, 0.0f);
-        for (int r = 0; r < S_real; ++r) {
-            const double *p = pos.f64() + size_t(r) * 3;
-            float ang[3 * F];
-            for (int ax = 0; ax < 3; ++ax)
-                for (int i = 0; i < F; ++i)
-                    ang[ax * F + i] = float(p[ax]) * inv[i];
-            for (int j = 0; j < R; ++j) {
-                const int jj = j % (3 * F);
-                rope_c[size_t(r) * R + j] = std::cos(ang[jj]);
-                rope_s[size_t(r) * R + j] = std::sin(ang[jj]);
-            }
-        }
-        // padding rows repeat row 0 so the table stays finite
-        for (int r = S_real; r < S; ++r)
-            for (int j = 0; j < R; ++j) {
-                rope_c[size_t(r) * R + j] = rope_c[j];
-                rope_s[size_t(r) * R + j] = rope_s[j];
-            }
-    }
+    build_rope_tables(dims, S_real, S, pos.f64(), rope_c, rope_s);
 
     // schedule
     {
@@ -634,16 +901,22 @@ bool RealCase::begin_step(const Config &cfg, int kk, const RealWeights &w, std::
 
     t_video = ts_v[size_t(kk)];
     t_audio = ts_a[size_t(kk)];
-    // Only a keyframe-conditioned layout has rows at the anchor timestep.
-    t_cond = n_cond > 0 ? std::max(t_video, dims.anchor_t) : t_video;
+    // Reference visual/audio rows are pinned at their noise-augmentation
+    // timestep; text, target video and target audio follow the schedules.
+    t_cond = n_cond > 0 ? std::max(t_video, cond_video_aug) : t_video;
+    t_audio_cond = n_audio_cond > 0 ? std::max(t_audio, cond_audio_aug) : t_audio;
 
-    // per-row timestep: text and generated video follow the video schedule, the
-    // keyframe anchors sit at t=0.999, the audio rows follow the audio schedule
+    // per-row timestep: use the explicit row->modality maps so interleaved
+    // multi-reference audio rows and target rows are classified correctly.
     {
         std::vector<float> rt(S_real);
-        for (int r = 0; r < S_real; ++r) rt[r] = t_video;
-        for (int r = n_text; r < audio_start; ++r) rt[r] = t_cond;
-        for (int r = audio_start; r < video_start; ++r) rt[r] = t_audio;
+        for (int r = 0; r < S_real; ++r) {
+            const int vo = video_of[size_t(r)];
+            const int ao = audio_of[size_t(r)];
+            if (vo >= 0 && vo < n_cond) rt[r] = t_cond;
+            else if (ao >= 0) rt[r] = (ao < n_audio_cond) ? t_audio_cond : t_audio;
+            else rt[r] = t_video;
+        }
         std::vector<float> u = rt;
         std::sort(u.begin(), u.end());
         u.erase(std::unique(u.begin(), u.end()), u.end());
@@ -662,7 +935,7 @@ bool RealCase::begin_step(const Config &cfg, int kk, const RealWeights &w, std::
     // the step's latents.  A rollout starts at step 0's recorded initial noise and
     // then uses its own previous x_out; a validation ladder instead reads each
     // step's recorded x_in_k so every step is independent.
-    if (!(cfg.real_rollout && kk > 0)) {
+    if (!input_pack && !(cfg.real_rollout && kk > 0)) {
         const std::string xin = ladder + "/x_in_" + std::to_string(kk) + ".npy";
         const std::string ain = ladder + "/a_x_in_" + std::to_string(kk) + ".npy";
         NpyArray x, a;
@@ -684,8 +957,8 @@ bool RealCase::begin_step(const Config &cfg, int kk, const RealWeights &w, std::
     // temb (host, fp32)
     temb.assign(size_t(T) * dims.temb_dim, 0.0f);
     real_time_embedding(dims, unique_ts, T, w, temb.data());
-    logf("%s: step %d: t_video %.9g t_audio %.9g t_cond %.9g -> %d distinct timesteps", TAG, kk, t_video,
-            t_audio, t_cond, T);
+    logf("%s: step %d: t_video %.9g t_audio %.9g t_cond %.9g t_audio_cond %.9g -> %d distinct timesteps",
+            TAG, kk, t_video, t_audio, t_cond, t_audio_cond, T);
     return true;
 }
 
@@ -786,7 +1059,7 @@ static void real_sbf_rows(int T, int temb_dim, const float *temb, std::vector<fl
 }
 
 void real_ntab_tables(const RealDims &d, int T, const float *temb, const RealWeights &w,
-        std::vector<float> &ntab) {
+        std::vector<float> &ntab, const float *lin_delta) {
     const int D = d.d;
     ntab.assign(size_t(2) * 9 * D, 0.0f);
     std::vector<float> sbf;
@@ -802,17 +1075,19 @@ void real_ntab_tables(const RealDims &d, int T, const float *temb, const RealWei
             lin[size_t(t) * N + n] = float(a);
         }
     }
+    if (lin_delta)
+        for (size_t i = 0; i < lin.size(); ++i) lin[i] += lin_delta[i];
     real_normout_tables(d, T, 9, lin.data(), w.normout_lin_b_f.data(), w.normout_w_f.data(),
             ntab.data());
 }
 
 void real_build_tables(const RealDims &d, int layers, int T, const float *temb, const RealWeights &w,
-        RealTables &out, int nthreads) {
+        RealTables &out, int nthreads, const float *block_delta, const float *lin_delta) {
     const int D = d.d;
-    out.tab.assign(size_t(layers) * 6 * 9 * D, 0.0f);
+    out.tab.assign(size_t(layers) * 6 * kAdalnMaxSlots * D, 0.0f);
     std::vector<float> sbf;
     real_sbf_rows(T, d.temb_dim, temb, sbf, &out.sbf);
-    real_ntab_tables(d, T, temb, w, out.ntab);
+    real_ntab_tables(d, T, temb, w, out.ntab, lin_delta);
     // per-layer AdaLN tables: out[t][n] = sum_k silu(temb)[t][k] * W_l[n][k] + bias[n]
     std::atomic<int> next{0};
     const int nt = std::max(1, nthreads);
@@ -833,10 +1108,26 @@ void real_build_tables(const RealDims &d, int layers, int T, const float *temb, 
                     lin[size_t(t) * d.adaln_n + n] = float(a) + b[n];
                 }
             }
+            if (block_delta) {
+                // block_delta is [layer][T][p*3+m][j] (RealAdaLN::tab order),
+                // while `lin` is the projection's flat [m][p][j] input to
+                // real_adaln_tables.
+                const float *bd = block_delta + size_t(l) * size_t(T) * size_t(d.adaln_n);
+                for (int t = 0; t < T; ++t)
+                    for (int p = 0; p < 6; ++p)
+                        for (int m = 0; m < 3; ++m) {
+                            const size_t lin_off = size_t(t) * size_t(d.adaln_n) +
+                                    size_t(m) * size_t(6 * d.d) + size_t(p * d.d);
+                            const size_t tab_off = size_t(t) * size_t(d.adaln_n) +
+                                    size_t(p * 3 + m) * size_t(d.d);
+                            for (int j = 0; j < d.d; ++j)
+                                lin[lin_off + size_t(j)] += bd[tab_off + size_t(j)];
+                        }
+            }
             // `real_adaln_tables` adds the bias itself; pass zeros here
             std::vector<float> zbias(size_t(d.adaln_n), 0.0f);
-            real_adaln_tables(d, T, 9, lin.data(), zbias.data(), w.normw.data() + size_t(l) * 2 * D,
-                    w.normw.data() + (size_t(l) * 2 + 1) * D, out.tab.data() + size_t(l) * 6 * 9 * D);
+            real_adaln_tables(d, T, kAdalnMaxSlots, lin.data(), zbias.data(), w.normw.data() + size_t(l) * 2 * D,
+                    w.normw.data() + (size_t(l) * 2 + 1) * D, out.tab.data() + size_t(l) * 6 * kAdalnMaxSlots * D);
         }
     };
     std::vector<std::thread> th;
@@ -878,12 +1169,6 @@ void RealWeights::prefetch_tensor(const std::string &name) const {
 }
 
 
-int RealAdaLN::find(float t) const {
-    const auto it = std::lower_bound(ts.begin(), ts.end(), t);
-    if (it == ts.end() || *it != t) return -1;
-    return int(it - ts.begin());
-}
-
 void real_adaln_timesteps(const RealCase &rc, int k0, int n, std::vector<float> &ts) {
     ts.clear();
     for (int k = k0; k < k0 + n && size_t(k) < rc.ts_v.size(); ++k) {
@@ -891,8 +1176,8 @@ void real_adaln_timesteps(const RealCase &rc, int k0, int n, std::vector<float> 
         const float ta = rc.ts_a[size_t(k)];
         ts.push_back(tv);
         ts.push_back(ta);
-        if (rc.n_cond > 0)
-            ts.push_back(std::max(tv, rc.dims.anchor_t));   // t_cond, exactly as begin_step()
+        if (rc.n_cond > 0) ts.push_back(std::max(tv, rc.cond_video_aug));
+        if (rc.n_audio_cond > 0) ts.push_back(std::max(ta, rc.cond_audio_aug));
     }
     std::sort(ts.begin(), ts.end());
     ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
@@ -1132,7 +1417,7 @@ void real_adaln_compress(RealAdaLN &pre, int nthreads) {
 void real_adaln_pack_gpu(const RealAdaLN &pre, int layers, int T, const float *unique_ts,
         std::vector<uint32_t> &rec, std::vector<uint8_t> &h, int nthreads) {
     if (!pre.cinfba) die("AdaLN pack_gpu: cache is not cinfba");
-    if (T <= 0 || T > 3) die("AdaLN pack_gpu: T=%d outside 1..3", T);
+    if (T <= 0 || T > kAdalnMaxT) die("AdaLN pack_gpu: T=%d outside 1..%d", T, kAdalnMaxT);
     const int D = pre.d, R = D / 8, TR = T * 3;
     if (layers > pre.layers) die("AdaLN pack_gpu: %d layers > cache %d", layers, pre.layers);
     std::vector<int> slot(static_cast<size_t>(T));
@@ -1201,8 +1486,8 @@ void real_adaln_fold(const RealDims &d, int layer, int slots, const float *C, co
 }
 
 void real_adaln_assemble(const RealAdaLN &pre, int layers, int T, const float *unique_ts,
-        const float *normw, float *tab) {
-    const int D = pre.d, n18 = 18 * D, stride = 6 * 9 * D, R = D / 8;
+        const float *normw, float *tab, const float *block_delta) {
+    const int D = pre.d, n18 = 18 * D, stride = 6 * kAdalnMaxSlots * D, R = D / 8;
     for (int l = 0; l < layers; ++l) {
         float *tabl = tab + size_t(l) * stride;
         std::fill(tabl, tabl + stride, 0.0f);
@@ -1210,44 +1495,54 @@ void real_adaln_assemble(const RealAdaLN &pre, int layers, int T, const float *u
         const float *n2w = n1w + D;
         for (int t = 0; t < T; ++t) {
             const int s = pre.find(unique_ts[t]);
-            if (s < 0) continue;
+            const float *bd = block_delta ? block_delta + (size_t(l) * T + t) * n18 : nullptr;
+            if (s < 0 && !bd) continue;
             if (pre.cinfba) {
                 for (int p = 0; p < 6; ++p)
                     for (int m = 0; m < 3; ++m) {
-                        const size_t row =
-                                (size_t(l) * size_t(pre.slots) + size_t(s)) * 18 + size_t(p * 3 + m);
-                        const uint8_t H = pre.hrow[row];
-                        const uint32_t *rp = pre.rec.data() + row * size_t(R) * 3;
-                        float *dp = tabl + size_t(p * 9 + t * 3 + m) * D;
+                        const int row = p * 3 + m;
+                        const float *dq = bd ? bd + size_t(row) * D : nullptr;
+                        float *dp = tabl + size_t(p * kAdalnMaxSlots + t * 3 + m) * D;
                         const float *nw = p == 1 ? n1w : p == 4 ? n2w : nullptr;
-                        for (int r = 0; r < R; ++r) {
-                            uint32_t o[4];
-                            adaln_decode8(rp + size_t(r) * 3, pre.side.data(), H, o);
-                            const uint16_t *vv = reinterpret_cast<const uint16_t *>(o);
-                            if (nw) {
-                                for (int j = 0; j < 8; ++j)
-                                    dp[size_t(r) * 8 + j] =
-                                            nw[size_t(r) * 8 + j] * (1.0f + bf16_to_f32_word(vv[j]));
-                            } else {
-                                for (int j = 0; j < 8; ++j)
-                                    dp[size_t(r) * 8 + j] = bf16_to_f32_word(vv[j]);
+                        if (s >= 0) {
+                            const size_t rowidx =
+                                    (size_t(l) * size_t(pre.slots) + size_t(s)) * 18 + size_t(row);
+                            const uint8_t H = pre.hrow[rowidx];
+                            const uint32_t *rp = pre.rec.data() + rowidx * size_t(R) * 3;
+                            for (int r = 0; r < R; ++r) {
+                                uint32_t o[4];
+                                adaln_decode8(rp + size_t(r) * 3, pre.side.data(), H, o);
+                                uint16_t vv[8];
+                                std::memcpy(vv, o, sizeof vv);
+                                for (int j = 0; j < 8; ++j) {
+                                    float v = bf16_to_f32_word(vv[j]);
+                                    if (dq) v += dq[size_t(r) * 8 + j];
+                                    if (nw) v = nw[size_t(r) * 8 + j] * (1.0f + v);
+                                    dp[size_t(r) * 8 + j] = v;
+                                }
+                            }
+                        } else {
+                            for (int j = 0; j < D; ++j) {
+                                float v = dq ? dq[j] : 0.0f;
+                                dp[j] = nw ? nw[j] * (1.0f + v) : v;
                             }
                         }
                     }
                 continue;
             }
-            const uint16_t *src =
-                    pre.tab.data() + (size_t(l) * size_t(pre.slots) + size_t(s)) * n18;
+            const uint16_t *src = s >= 0 ? pre.tab.data() +
+                    (size_t(l) * size_t(pre.slots) + size_t(s)) * n18 : nullptr;
             for (int p = 0; p < 6; ++p)
                 for (int m = 0; m < 3; ++m) {
-                    const uint16_t *sp = src + size_t(p * 3 + m) * D;
-                    float *dp = tabl + size_t(p * 9 + t * 3 + m) * D;
-                    if (p == 1 || p == 4) {
-                        const float *nw = p == 1 ? n1w : n2w;
-                        for (int j = 0; j < D; ++j)
-                            dp[j] = nw[j] * (1.0f + bf16_to_f32_word(sp[j]));
-                    } else {
-                        for (int j = 0; j < D; ++j) dp[j] = bf16_to_f32_word(sp[j]);
+                    const int row = p * 3 + m;
+                    const uint16_t *sp = src ? src + size_t(row) * D : nullptr;
+                    const float *dq = bd ? bd + size_t(row) * D : nullptr;
+                    float *dp = tabl + size_t(p * kAdalnMaxSlots + t * 3 + m) * D;
+                    const float *nw = (p == 1 || p == 4) ? (p == 1 ? n1w : n2w) : nullptr;
+                    for (int j = 0; j < D; ++j) {
+                        float v = sp ? bf16_to_f32_word(sp[j]) : 0.0f;
+                        if (dq) v += dq[j];
+                        dp[j] = nw ? nw[j] * (1.0f + v) : v;
                     }
                 }
         }
@@ -1278,10 +1573,16 @@ void real_schedule_step(const RealCase &c, int k, const float *v, const float *a
         }
     }
     x_out_a.resize(size_t(c.n_audio) * c.dims.audio_ch);
-    for (size_t i = 0; i < x_out_a.size(); ++i) {
-        const float xr = c.a_audio[i];
-        const float denoised = xr + asft * a[i];
-        x_out_a[i] = aratio * xr + (1.0f - aratio) * denoised;
+    // Reference soundtracks are pinned exactly like the visual anchors.
+    std::memcpy(x_out_a.data(), c.a_audio.data(),
+                size_t(c.n_audio_cond) * c.dims.audio_ch * 4);
+    for (int r = c.n_audio_cond; r < c.n_audio; ++r) {
+        for (int j = 0; j < c.dims.audio_ch; ++j) {
+            const size_t i = size_t(r) * c.dims.audio_ch + j;
+            const float xr = c.a_audio[i];
+            const float denoised = xr + asft * a[i];
+            x_out_a[i] = aratio * xr + (1.0f - aratio) * denoised;
+        }
     }
 }
 

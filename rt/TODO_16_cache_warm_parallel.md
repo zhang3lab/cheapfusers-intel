@@ -136,6 +136,9 @@ aggregate 仍只有 ~1.2 GiB/s。card0 的 text 与其它卡 warm 只重叠了 ~
     已替换 `out/pkg_t2va_w.cinfba`，旧文件保留为
     `out/pkg_t2va_w.old.cinfba`；最小复现 `run.sh` 默认改读旧备份，仍 37.3
     MiB/s。旧备份删除后慢读复现就随之消失（新包不再复现）。
+  - **2026-12-25（TODO_19）**：v1 包格式兼容已删除；`pkg_t2va_w.old.cinfba`
+    仅作为慢读复现的原始文件保留（不能再被 rt 加载）；active
+    `out/pkg_t2va_w.cinfba` 已按 v2 重新生成。
   - 重写后 P=3 1-step 验证（当时只有 3 张卡可用）：prelude 11.5 s（package
     warm 0 GiB missing，仅 PTE 0.73 s），cache warm 3.68 GiB/卡 1.4–1.8 s，
     step0 24.1 s（P=3 稳态模型 ~24.2 s）；4 个输出数组与

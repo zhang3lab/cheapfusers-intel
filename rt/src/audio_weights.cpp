@@ -195,7 +195,6 @@ bool Weights::load(const std::string &dir, std::string &err, int lat_frames_) {
     if (Lin != lat_frames * 800)
         die("audio: decoder produced %d samples, expected %d for %d latents", Lin,
             lat_frames * 800, lat_frames);
-    if (Lin > kAudioLen) die("audio: %d samples exceed the %d-sample stage buffers", Lin, kAudioLen);
     audio_len = Lin;
 
     // ---- 21 AMPBlocks ----

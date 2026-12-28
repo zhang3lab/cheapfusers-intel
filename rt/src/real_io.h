@@ -52,6 +52,9 @@ bool npy_write_f32(const std::string &path, const float *data,
 // Write a C-order uint8 .npy (the decoded video frames).
 bool npy_write_u8(const std::string &path, const uint8_t *data,
         const std::vector<int64_t> &shape, std::string &err);
+// Write a C-order int32 .npy (input-pack token tags).
+bool npy_write_i32(const std::string &path, const int32_t *data,
+        const std::vector<int64_t> &shape, std::string &err);
 // Write a C-order uint32 .npy (the QKV exponent histograms).
 bool npy_write_u32(const std::string &path, const uint32_t *data,
         const std::vector<int64_t> &shape, std::string &err);
@@ -59,6 +62,15 @@ bool npy_write_u32(const std::string &path, const uint32_t *data,
 bool npz_list(const std::string &path, std::vector<std::string> &names, std::string &err);
 bool npz_read(const std::string &path, const std::string &member, NpyArray &out,
         std::string &err);
+
+// Small JSON metadata files (model_index.json, variant sidecars) -- not the
+// safetensors/index parsers.  `dotted` is an object path such as
+// "_minimax_h3.partition".  found=false means a component was missing; a false
+// return means the file could not be read/parsed or had the wrong value type.
+bool json_file_get_string(const std::string &path, const std::string &dotted,
+        std::string &out, bool &found, std::string &err);
+bool json_file_get_kind(const std::string &path, const std::string &dotted,
+        std::string &kind, bool &found, std::string &err);
 
 // ---------------------------------------------------------------------------
 // safetensors
@@ -78,6 +90,9 @@ struct SafeTensors {
     std::string path;   // for posix_fadvise(DONTNEED) once the shard is done
     std::vector<std::string> names;
     std::vector<StTensor> tensors;
+    // safetensors __metadata__ (string -> string), kept for LoRA alpha / tool
+    // provenance.  The tensor header itself never carries these entries.
+    std::vector<std::pair<std::string, std::string>> metadata;
 
     SafeTensors() = default;
     SafeTensors(const SafeTensors &) = delete;
@@ -94,6 +109,7 @@ struct SafeTensors {
     // 1.2 GB/s of the disk's 2.2 GB/s without lookahead.
     void prefetch(const StTensor &t) const;
     const StTensor *find(const std::string &name) const;
+    const std::string *meta(const char *key) const;
     ~SafeTensors() { close(); }
 };
 

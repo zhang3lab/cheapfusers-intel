@@ -10,6 +10,8 @@
 
 size_t g_dev_bytes = 0;
 size_t g_host_pinned_bytes = 0;
+size_t g_dev_peak_bytes = 0;
+size_t g_host_pinned_peak_bytes = 0;
 
 void Ze::init(int ncards) {
     ZECK(zeInit(ZE_INIT_FLAG_GPU_ONLY));
@@ -63,6 +65,13 @@ void Ze::init(int ncards) {
             ZECK(zeCommandQueueCreate(ctx, c.dev, &qd, &c.queue));
             ZECK(zeCommandListCreateImmediate(ctx, c.dev, &qd, &c.imm));
             ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+            // Regular command lists are not ordered by default.  The card's
+            // custom OpenCL kernels are appended without per-command events,
+            // so enforce in-order execution explicitly.  Without this the
+            // vision tower can run the LayerNorm before its input add/GEMM and
+            // the image pooler varies across processes (5.15-5.93%).  The
+            // immediate oneDNN list has the equivalent queue flag above.
+            ld.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
             ld.commandQueueGroupOrdinal = 0;
             ZECK(zeCommandListCreate(ctx, c.dev, &ld, &c.batch));
 
@@ -96,6 +105,7 @@ void Ze::init(int ncards) {
                     if (zeCommandQueueCreate(ctx, c.dev, &qd2, &c.queue2) != ZE_RESULT_SUCCESS)
                         break;
                     ze_command_list_desc_t ld2 = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+                    ld2.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
                     ld2.commandQueueGroupOrdinal = k;
                     if (zeCommandListCreate(ctx, c.dev, &ld2, &c.batch2) != ZE_RESULT_SUCCESS)
                         break;
@@ -166,6 +176,7 @@ void Buf::dev_alloc(Ze &z, ze_device_handle_t d, size_t n, const char *tag) {
     dev = d;
     ctx = z.ctx;
     g_dev_bytes += n;
+    if (g_dev_bytes > g_dev_peak_bytes) g_dev_peak_bytes = g_dev_bytes;
     if (getenv("RT_VERBOSE_ALLOC"))
         logf("[alloc] dev %-10s %8.1f MiB", tag ? tag : "?", n / 1048576.0);
 }
@@ -187,6 +198,8 @@ bool Buf::try_host_alloc(Ze &z, size_t n, const char *tag) {
     kind = HOST;
     ctx = z.ctx;
     g_host_pinned_bytes += n;
+    if (g_host_pinned_bytes > g_host_pinned_peak_bytes)
+        g_host_pinned_peak_bytes = g_host_pinned_bytes;
     if (getenv("RT_VERBOSE_ALLOC"))
         logf("[alloc] host %-10s %8.1f MiB", tag ? tag : "?", n / 1048576.0);
     return true;

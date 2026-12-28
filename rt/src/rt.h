@@ -37,41 +37,33 @@ struct Config {
     int heads = 56;
     int dh = 128;               // head dim
     int ffn = 14336;
-    int layers = 1;             // layers actually executed
     int resident = 50;          // distinct weight layers resident in host DRAM
-    int steps = 1;              // denoise steps (1 for the v1 schedule test)
     double cache_gib = -1.0;    // per-card cinfba cache; <0 = auto from VRAM
     double vram_gib = 8.0;      // per-card VRAM budget
     int chunk = 2048;           // token chunk for the activation-heavy GEMMs
-    int check = 0;              // 0 none, 1 A2A+end-to-end checks
-    int warmup = 1;             // warmup steps with dummy weights
-    int dump_input = 0;         // write the layer input to <out>/input.bin
-    int dump_inter = 0;         // dump o_tok/out/ffn intermediates
-    int dump_planes = 0;        // plane/O-only A2A cross-check run
-    double input_scale = 1.0;   // synthetic input magnitude (keep the pipeline finite)
-    double weight_scale = 1.0 / 512.0;  // cinfba stream -> effective weight magnitude
-    unsigned seed = 1234u;
-    std::string out = "rt_out";
+    double weight_scale = 1.0;  // weight-package ABI scale (real weights are 1.0)
     std::string kernels = "build/kernels";   // directory with our zebin
     std::string attn_bins = "";              // attention zebin directory
     // 4 = the checkpointed first/middle/middle/last split (faster, and
     // deterministic since the inter-segment barrier in attn.cpp); 1 = one
     // 1024-tile dispatch (`whole`).
     int attn_segments = 4;
-    int overlap_fetch = 0;   // prefetch the next layer's weights on the copy-only queue
-    int h3_block = 1;        // real H3 block: pre-norm + adaLN modulate + gated residual
     int qkv_cinfba = 1;      // QKV-only cinfba-12 A2A, on by default (per-layer/tensor H)
-    std::string gemm_override;               // optional kernel token override
 
-    // ---- real-input (fl2va ladder) mode ----
-    int real = 0;              // 1 = real checkpoint + fixtures instead of synthetic data
-    int S_real = 0;            // real packed rows (0 = synthetic, S is the sequence)
+    // real path is the default; this records an explicit --real for the
+    // encode-phase -> DiT handoff.
+    int real_explicit = 0;
+    int S_real = 0;            // real packed rows (overridden from the case/pack)
+    // Input-pack initial-noise policy: auto = task default (t2va/fl2va -> sglang,
+    // ref2va -> diffusers), or force diffusers / sglang canonical for all packs.
+    std::string noise_policy = "auto";
     std::string real_model = "/mnt/dache/models/MiniMax-H3/transformer";
     std::string real_case = "/mnt/dache/cheapfusers/fixtures/h3/case-I2VA";
     std::string real_steps_dir;     // empty = <real_case>/denoise_steps_57_b50_cuda_ladder
     std::string real_out;           // empty = <real_case>/rt_real
     int step0 = 0;                  // first denoise step to run
     int nsteps = 1;                 // number of denoise steps
+    int step0_explicit = 0, nsteps_explicit = 0;   // CLI value was supplied
     int real_rollout = 0;           // --rollout: feed x_out_k back as x_in_{k+1}
     int blocks = 0;                 // blocks to run (0 = all 50)
     int dump_tables = 0;            // dump per-step host tables (debug)
@@ -83,6 +75,31 @@ struct Config {
     // directly.  Empty = compute on the fly.  The dump options write packages.
     std::string weight_pkg, adaln_pkg;
     std::string dump_weight_pkg, dump_adaln_pkg;
+    // "auto" (model_index/h3_variant.json) or an explicit fl2va/ref2va.  The
+    // resolved variant is recorded in v2 package headers and manifests.
+    std::string model_variant = "auto";
+    // --pkg-info: print a weight/AdaLN package's header/manifest summary and exit
+    std::string pkg_info;
+
+    // ---- TODO_20 P0-4: native input-encode phase ----
+    int encode_phase = 0;           // --encode-phase: run native Qwen3-VL + VAE encoders first
+    int qwen_layers = 50;           // Qwen3-VL text layers to run
+    std::string qwen_ref = "/mnt/dache/cheapfusers/rt/test/ref/qwen3vl_ref2va";
+    std::string qwen_pkg = "/mnt/dache/cheapfusers/out/qwen3vl_w.cinfba";
+    std::string text_encoder_model = "/mnt/dache/models/MiniMax-H3/text_encoder";
+    std::string qwen_gqa_bins = "/mnt/dache/cheapattention-intel-xe_hpg/release/xe_hpg/out_gqa";
+    std::string encode_out = "/mnt/dache/cheapfusers/out/phase_encode";
+    std::string encode_video_pixels = "/mnt/dache/cheapfusers/rt/test/ref/vae_encoder/video90_pixels_norm.npy";
+    std::string encode_image_pixels = "/mnt/dache/cheapfusers/rt/test/ref/vae_encoder/keyframe_pixels_norm.npy";
+    std::string encode_audio_wave = "/mnt/dache/cheapfusers/rt/test/ref/audio_encoder/example1_audio.npy";
+    // P1: media pack written by tools/h3_preprocess.py (FFmpeg outside rt).
+    // When non-empty the encode phase uses its raw frames/audio instead of the
+    // fixed P0 tensors above.
+    std::string media_pack;
+    // Tokenizer directory for the native presentation.  Empty = the
+    // `tokenizer` sibling of --text-encoder.
+    std::string tokenizer;
+    int encode_skip_qwen = 0, encode_skip_video = 0, encode_skip_audio = 0;
 
     // ---- M5: decode the last denoise step with the VAEs ----
     int vae_decode = 0;             // --vae-decode: after the loop, decode x_out_<last_k>
@@ -91,11 +108,21 @@ struct Config {
     std::string audio_vae_model = "/mnt/dache/models/MiniMax-H3/audio_vae";
     std::string vae_ref;            // optional dir with pixels_fp32*.npy (M4 reference)
     std::string audio_ref;          // optional dir with audio.npy (M4-C reference)
+
+    // ---- community H3 LoRA -------------------------------------------------
+    std::string lora_path;          // one adapter; path[:strength]
+    float lora_strength = 1.0f;
+    int lora_qkv_layout = 0;        // 0 auto, 1 contiguous, 2 per-head
+    int lora_compute = 0;           // 0 auto, 1 bf16, 2 f32
+    int lora_delta = 0;             // 0 f32, 1 bf16
+    int lora_strict = 0;
+    int lora_allow_partial = 1;
+    int lora_inspect = 0;
 };
 
-// cinfba scheme-B exponent base: the synthetic weights live in [2,16) (H=64);
-// real bf16 weights live in [2^-15, 2) (H=56) and the rare values outside are
-// snapped to the nearest representable magnitude by the encoder.
+// cinfba scheme-B exponent base: real bf16 weights live in [2^-15, 2) (H=56)
+// and the rare values outside are snapped to the nearest representable magnitude
+// by the encoder.
 static constexpr int kCinfbaH = 56;
 
 struct Shapes {
@@ -172,7 +199,7 @@ static inline float bf16_to_f32(uint16_t u) { return bits_f32(uint32_t(u) << 16)
 // old exact path for A/B against pre-2026-12-08 artifacts.
 bool gemm_dst_bf16();
 
-// deterministic xorshift for reproducible synthetic inputs
+// deterministic xorshift for reproducible self-tests
 struct Rng {
     uint64_t s;
     explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}

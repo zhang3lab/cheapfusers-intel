@@ -148,3 +148,44 @@ __kernel void aud_copy(__global float *a, __global const float *b, ulong n) {
     }
     *(__global float4 *)(a + i) = *(__global const float4 *)(b + i);
 }
+
+// ---- encoder-only kernels --------------------------------------------------
+// Strided Conv1d im2col.  `aud_im2col` is the stride-1 decoder variant; the
+// encoder's downsample convolutions need x[t*stride + j*dil - pad].
+__kernel void aud_im2col_s(__global float *A, __global const float *x, int m0, int rows_pb,
+                           int L, int ci, int k, int dil, int pad, int stride) {
+    const int K = ci * k;
+    const int q = get_global_id(0) * 4;
+    const int lrow = get_global_id(1);
+    if (q >= K) return;
+    const int m = m0 + lrow;
+    const int b = m / rows_pb, t = m - b * rows_pb;
+    __global float *dst = A + (size_t)lrow * K + q;
+    for (int i = 0; i < 4; ++i) {
+        const int qq = q + i;
+        if (qq >= K) break;
+        const int ci_i = qq / k, j = qq - ci_i * k;
+        const int src = t * stride + j * dil - pad;
+        dst[i] = (src >= 0 && src < L) ? x[((size_t)b * ci + ci_i) * L + src] : 0.0f;
+    }
+}
+
+// Snake1d (the DAC encoder activation): x + 1/(alpha+1e-9) * sin(alpha*x)^2.
+// The released encoder stores alpha directly (unlike SnakeBeta's log-space
+// alpha/beta parameters).  Out-of-place because the residual also needs x.
+__kernel void aud_snake1(__global float *out, __global const float *x,
+                         __global const float *alpha, int C, int L) {
+    const int i = get_global_id(0) * 4;
+    const int bc = get_global_id(1);
+    if (i >= L) return;
+    const int c = bc % C;
+    const float a = alpha[c];
+    const float inv = 1.0f / (a + 1e-9f);
+    __global const float *p = x + (size_t)bc * L + i;
+    __global float *o = out + (size_t)bc * L + i;
+    for (int k = 0; k < 4; ++k) {
+        if (i + k >= L) break;
+        const float s = sin(a * p[k]);
+        o[k] = p[k] + inv * s * s;
+    }
+}

@@ -1,13 +1,8 @@
-// weights.cpp -- reservoir generation and cache layout.
+// weights.cpp -- reservoir cache layout and pinned staging.
 #include "weights.h"
 
-#include <atomic>
-#include <cstring>
 #include <thread>
 
-#include <sys/mman.h>
-
-#include "cinfba/cinfba_schemeB.hpp"
 #include "l0.h"
 
 // Allocation granularity of the cached prefix per tensor.  It used to be 4 MiB,
@@ -39,91 +34,7 @@ WLayout make_wlayout(const Shapes &s, int resident, size_t cache_budget) {
     size_t cached_sum = L.cache_per_layer * size_t(resident);
     L.hit = double(cached_sum) / double(s.w_total);
     return L;
-}
-
-void gen_stream(uint8_t *stream, int K, int N, uint32_t seed) {
-    // one record = 4 rows (n) x 1 k-pair; H = 64, so E must be in [128,143]
-    uint16_t w[4][2];
-    int H[4] = {64, 64, 64, 64};
-    uint8_t rec[cinfbaB::kRecordBytes];
-    for (int n0 = 0; n0 < N; n0 += 4) {
-        for (int k0 = 0; k0 < K; k0 += 2) {
-            for (int r = 0; r < 4; ++r) {
-                for (int j = 0; j < 2; ++j) {
-                    // hash of (n,k,seed): per-element sign/exponent/mantissa with
-                    // no structure, so the layer stays balanced (silu does not
-                    // saturate and the P=1 vs P=3 check is meaningful).
-                    uint32_t k = uint32_t(k0 + j), n = uint32_t(n0 + r);
-                    uint32_t h = (n * 0x9E3779B1u) ^ (k * 0x85EBCA77u) ^ seed;
-                    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
-                    uint32_t sg = (h >> 31) & 1u;
-                    uint32_t e = 128u + ((h >> 8) & 3u);      // 2^1 .. 2^4, q in 0..1
-                    uint32_t mant = (h >> 16) & 0x7Fu;
-                    w[r][j] = uint16_t((sg << 15) | (e << 7) | mant);
-                }
-            }
-            if (!cinfbaB::packRecord(w, H, rec)) {
-                // cannot happen: E in [128,143] -> q in [0,7]
-                std::memset(rec, 0, sizeof rec);
-            }
-            cinfbaB::storeRecordSoA(stream, n0, k0, K, rec);
-        }
-    }
-}
-
-void Reservoir::alloc(Ze &z, size_t total, size_t pin_limit, const char *what) {
-    if (total && total <= pin_limit) {
-        host.host_alloc(z, total, what);
-        pinned = true;
-    } else {
-        // 2 MiB aligned + MADV_HUGEPAGE: 4 KiB pages make the driver's
-        // get_user_pages() path dominate DMA from host memory.
-        void *q = nullptr;
-        if (posix_memalign(&q, 2u << 20, total)) die("posix_memalign");
-        madvise(q, total, MADV_HUGEPAGE);
-        host.adopt_pageable(q, total);
-        pinned = false;
-    }
-    logf("weights: %d resident layers, %.2f GiB %s, cache hit %.1f%% (%.2f GiB cached)",
-            resident, total / 1073741824.0, pinned ? "pinned" : "pageable+THP",
-            layout.hit * 100.0, layout.cache_total / 1073741824.0);
-}
-
-void Reservoir::build(Ze &z, const Shapes &s, int resident, size_t cache_budget, uint32_t seed,
-        size_t pin_limit) {
-    layout = make_wlayout(s, resident, cache_budget);
-    this->resident = resident;
-    layer_bytes = s.w_layer;
-    size_t total = s.w_layer * size_t(resident);
-    alloc(z, total, pin_limit, "weights");
-    // generate layers in parallel
-    std::atomic<int> next{0};
-    int nthreads = std::min((int)std::thread::hardware_concurrency(), resident);
-    if (nthreads < 1) nthreads = 1;
-    double t0 = now_sec();
-    std::vector<std::thread> th;
-    uint8_t *base = host.as<uint8_t>();
-    for (int t = 0; t < nthreads; ++t) {
-        th.emplace_back([&, t]() {
-            for (;;) {
-                int l = next.fetch_add(1);
-                if (l >= resident) break;
-                uint8_t *p = base + size_t(l) * s.w_layer;
-                uint32_t sd = seed + uint32_t(l) * 2654435761u;
-                gen_stream(p + layout.off_qkv, s.d, s.qkv_n, sd);
-                gen_stream(p + layout.off_out, s.di, s.d, sd + 1);
-                gen_stream(p + layout.off_ff, s.d, s.ff_n, sd + 2);
-                gen_stream(p + layout.off_down, s.F, s.d, sd + 3);
-                if (s.w_adaln) gen_stream(p + layout.off_adaln, s.temb_dim, s.adaln_n, sd + 4);
-            }
-        });
-    }
-    for (auto &x : th) x.join();
-    logf("weights: generated in %.1f s (%.1f GB/s)", now_sec() - t0,
-            total / (now_sec() - t0) / 1e9);
-}
-
-// ---------------------------------------------------------------------------
+}// ---------------------------------------------------------------------------
 // pinned staging ring for the per-layer fetch
 // ---------------------------------------------------------------------------
 bool PinnedStage::init(Ze &z, const Shapes &s, const WLayout &L, const Reservoir &r,

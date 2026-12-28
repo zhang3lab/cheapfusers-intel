@@ -52,9 +52,7 @@ static void upload(Buf &dev, Card &c, const std::string &p, size_t bytes) {
 
 int main(int argc, char **argv) {
     std::string ref = argc > 1 ? argv[1] : "/tmp/attn8k";
-    std::string bins = argc > 2 ? argv[2]
-            : (getenv("ATTN_BINS") ? getenv("ATTN_BINS")
-                                   : "../third_party/cheapattention-intel/xe_hpg/out");
+    std::string bins = argc > 2 ? argv[2] : "/mnt/dache/cheapattention-intel-xe_hpg/prod/out";
     const int S = argc > 3 ? atoi(argv[3]) : 8192;
     const int blocks = S / 64, tiles = S / 32, segs = 4, seg_tiles = tiles / segs;
     const size_t q_bytes = size_t(blocks) * 16384, kv_bytes = size_t(tiles) * 8192;

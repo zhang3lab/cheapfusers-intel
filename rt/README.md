@@ -1,14 +1,158 @@
 # `rt/` — async Ulysses v1 (host staging, no compute/copy overlap)
 
+> **CLI default (2026-12-28).** `rt` runs the real input path.  The old synthetic
+> kernel/performance harness has been removed.  `--encode-phase` and `--pkg-info`
+> are standalone modes; an explicit `--real` after `--encode-phase` chains into
+> the DiT phase in the same process.
+
+## SGLang H3 modes (quick start)
+
+`rt` consumes the `minimax_h3.request/v1` request subset used by SGLang.  The
+SGLang public tasks are `t2va`, `fl2va` and `ref2va`; I2VA and FL2VA are both
+`fl2va` keyframe variants (our preprocessor also accepts the legacy task alias
+`i2va` and normalizes it to `fl2va`).
+
+| Mode | request `task` | `conditions` |
+|---|---|---|
+| T2VA | `t2va` | no conditions (`[]`) |
+| I2VA | `fl2va` | one keyframe image: `{"type":"image","uri":"first.png","role":"keyframe","frame_index":0}` |
+| FL2VA | `fl2va` | keyframe image(s): `frame_index` `0`, `-1` or first+last `0`/`-1` |
+| Ref2VA | `ref2va` | at least one `role:"reference"` image/video/video_audio/audio; keyframes may be added, but keyframe-only requests must use `fl2va` |
+
+A minimal request (T2VA) is:
+
+```json
+{
+  "schema": "minimax_h3.request/v1",
+  "task": "t2va",
+  "prompt": "A short description of the video and its soundtrack.",
+  "conditions": [],
+  "target": {
+    "short_edge": 768,
+    "aspect_ratio": "16:9",
+    "duration_seconds": 5.0
+  },
+  "seed": 0,
+  "num_inference_steps": 49,
+  "flow_shift": 12.0,
+  "audio_flow_shift": 3.0
+}
+```
+
+For I2VA/FL2VA use `"task": "fl2va"` and the keyframe conditions from the
+table.  For Ref2VA use `"task": "ref2va"` and reference conditions, for example
+`[{"type":"video","uri":"reference.mp4","role":"reference"}]`.  Relative URIs
+resolve against the request file; URLs are rejected.  With
+`target.aspect_ratio: "auto"`, `fl2va` derives the canvas from the first
+keyframe, while `t2va`/`ref2va` resolve to the policy default `16:9`.  See
+[MEDIA_PACK.md](MEDIA_PACK.md) for the complete condition/target subset.
+
+All four modes then use the same three stages:
+
+```bash
+# from the repository root: raw media -> media pack
+python3 rt/tools/h3_preprocess.py --request request.json --out media_pack
+
+# prompt/vision/reference audio/video -> input pack (encode phase only)
+rt/build/rt --encode-phase --cards 4 --media-pack media_pack --encode-out input_pack \
+    --qwen-pkg out/qwen3vl_w.cinfba \
+    --text-encoder /mnt/dache/models/MiniMax-H3/text_encoder \
+    --vae /mnt/dache/models/MiniMax-H3/vae \
+    --audio-vae /mnt/dache/models/MiniMax-H3/audio_vae
+
+# DiT + VAE decode.  T2VA/I2VA/FL2VA use the fl2va transformer:
+rt/build/rt --case input_pack \
+    --model /mnt/dache/models/MiniMax-H3/transformer --model-variant fl2va \
+    --resident 50 --blocks 50 --rollout --vae-decode --real-out out/my_run
+```
+
+Ref2VA uses the reference-specialist weights instead
+(`--model /mnt/dache/models/MiniMax-H3/transformer_ref --model-variant ref2va`).
+`--weight-pkg`/`--adaln-pkg`/`--vae-image` are optional speedups and their
+task/schedule-specific defaults are shown in the wrappers
+`run_t2va_sglang.sh` and `run_ref2va_lineart.sh`; for a custom schedule omit
+`--adaln-pkg` or generate a matching one.  To run encode and DiT in one process,
+append `--real` plus the DiT flags to the encode command.  Input-pack sizes,
+schedule steps and rollout settings are stored in the pack, so `--nsteps`/`--step`
+can normally be left to the pack.
+
+## Build
+
+```bash
+# oneDNN with the Level Zero runtime + the gemmstone kernel-override hook
+cmake -S ../oneDNN -B ../build/onednn-ze -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DDNNL_GPU_RUNTIME=ZE -DDNNL_GPU_VENDOR=INTEL \
+      -DONEDNN_BUILD_GRAPH=OFF -DONEDNN_DEV_MODE=ON \
+      -DDNNL_BUILD_TESTS=OFF -DDNNL_BUILD_EXAMPLES=OFF
+ninja -C ../build/onednn-ze dnnl
+
+cd rt
+source /opt/intel/oneapi/setvars.sh
+make kernels           # ocloc: rt/build/kernels/pack_dg2.bin
+make -j               # build/rt, build/pack_test, build/attn_test
+```
+
+## Precomputed packages and VAE image
+
+The quickrun's `--weight-pkg`, `--adaln-pkg` and `--vae-image` are optional
+caches.  Generate the first two with the provided scripts (they select the
+official case/model/schedule and stop after the AdaLN dump):
+
+```bash
+# FL2VA/T2VA: out/pkg_t2va_w.cinfba, out/pkg_t2va_a.cinfba, out/pkg_t2va_a49.cinfba
+rt/dump_t2va_packages.sh
+# Ref2VA: out/pkg_ref2va_w.cinfba, out/pkg_ref2va_a20.cinfba
+rt/dump_ref2va_packages.sh
+```
+
+The underlying flags are:
+
+```bash
+# from rt/
+RT_ADALN_DUMP_ONLY=1 ./build/rt ... --dump-weight-pkg <weight> --dump-adaln-pkg <adaln>
+```
+
+For a custom case/schedule, for example:
+
+```bash
+cd rt
+COMMON=(--real --cards 4 \
+  --model /mnt/dache/models/MiniMax-H3/transformer --model-variant fl2va \
+  --case ../fixtures/h3/case-T2VA-sglang-5s \
+  --steps-dir ../fixtures/h3/case-T2VA-sglang-5s/denoise_steps_37_b50 \
+  --resident 50 --blocks 50 --step 0)
+
+# first pass: checkpoint -> weight package + a small 2-step AdaLN package
+env RT_ADALN_DUMP_ONLY=1 ./build/rt "${COMMON[@]}" --nsteps 2 \
+  --dump-weight-pkg ../out/pkg_t2va_w.cinfba \
+  --dump-adaln-pkg ../out/pkg_t2va_a.cinfba
+
+# later schedule: reuse the weight package, dump the 49-step AdaLN package
+env RT_ADALN_DUMP_ONLY=1 ./build/rt "${COMMON[@]}" --nsteps 49 \
+  --weight-pkg ../out/pkg_t2va_w.cinfba \
+  --dump-adaln-pkg ../out/pkg_t2va_a49.cinfba
+```
+
+Load the results with `--weight-pkg <weight>` and `--adaln-pkg <adaln>`.  An
+AdaLN package records its timestep schedule, so it must be regenerated when the
+schedule/slot count changes; omit `--adaln-pkg` to compute it on the fly.  A
+weight package is tied to the model variant/checkpoint.
+
+`--vae-image` is a different cache and has no separate dump flag: the first
+`--vae-decode` run with `--vae-image <path>` builds and saves it from `--vae`
+when the file is missing or corrupt, and later runs reuse it.  The T2VA and
+Ref2VA run scripts already default to `out/vae_w16.bin`.  Delete the image to
+force a rebuild.
+
 > **Real input (2026-12-10).** `rt/` also runs the *real* MiniMax-H3 fl2va ladder
 > (S = 61,039 rows) from the checkpoint and the recorded fixtures, in the same
 > pure-C++/Level-Zero style — weights streamed as 12-bit cinfba streams, real
 > per-row AdaLN tables, packing, both output heads and the Euler scheduler. This
-> is a separate entry point (`--real`, `src/real*`); the synthetic harness below
-> is unchanged and still the performance reference. Usage, the S=61039 padding
+> is now the CLI path (`src/real*`); the former synthetic harness was removed on
+> 2026-12-28. Usage, the S=61039 padding
 > trick (K=V=0 pad rows + an exact denominator correction in `attn_combine`), the
-> stage-by-stage verification and the four bugs it found in the synthetic path are
-> in [`REAL_INPUT.md`](REAL_INPUT.md).
+> stage-by-stage verification and the four bugs found during real-input bring-up
+> are in [`REAL_INPUT.md`](REAL_INPUT.md).
 
 > **SGLang T2VA 5 s, P=4 (2026-12-16).** `--real` now also runs a T2VA sample
 > (`fixtures/h3/case-T2VA-sglang-5s`): the SGLang MiniMax-H3 cookbook request with
@@ -67,6 +211,146 @@
 > [`TODO_14_precomputed_cinfba_packages.md`](TODO_14_precomputed_cinfba_packages.md)
 > and [`../research/precomputed_packages/`](../research/precomputed_packages/).
 
+> **Package generation tags (`TODO_19`, 2026-12-25).** Package format v2 adds an
+> explicit checkpoint variant, composition (`base`/`lora_merged`/`weight_mixed`),
+> a shared `model_tag` (weight state) and per-package `generation_tag` (kind,
+> format, geometry/schedule), plus a sidecar `<pkg>.manifest.json`. v2 loaders
+> reject a wrong variant/composition and verify weight/AdaLN pairs share a model
+> tag; the v1 package format is retired and v1 files are rejected. The variant is
+> resolved from `--model-variant`, `h3_variant.json`, or the parent
+> `model_index.json`; `--pkg-info` prints identity without loading a checkpoint.
+> `RT_PKG_DIGEST=1` records a payload SHA-256; `RT_VERIFY_PKG_DIGEST=1` verifies
+> it on load. Ref2VA packages: `out/pkg_ref2va_w.cinfba` +
+> `out/pkg_ref2va_a20.cinfba` (generated by `dump_ref2va_packages.sh`);
+> `run_ref2va_lineart.sh` uses them when present. FL2VA active packages
+> (`out/pkg_t2va_w.cinfba`, `pkg_t2va_a.cinfba`, `pkg_t2va_a49.cinfba`) are
+> regenerated as v2 by `dump_t2va_packages.sh`.
+> Ref2VA 50-block/1-step with both packages: **38.6 s** after the 2026-12-25
+> 04:07 card3 link recovery (root port back to x16 Gen3; copy_bench ~10 GB/s;
+> T2VA 1-step 19.2 s). The earlier 140.1 s was limited by card3's PCIe x1 link
+> (the other cards wait ~1.1 s/layer at the A2A barrier); dropping card3
+> (`--cards 3`) gave 52.2 s. See
+> [`RESEARCH_a2a_wait.md`](RESEARCH_a2a_wait.md). The LoRA/mix recipe design is in
+> [`TODO_19_package_generation_tags.md`](TODO_19_package_generation_tags.md).
+> Diagnostics: `RT_CARD_STATS=1` prints per-card phase averages; `build/copy_bench`
+> measures per-card pinned H2D/D2H bandwidth. The full Ref2VA 20-step sample is
+> now complete: **823.7 s** (prelude + 20 steps + VAE/audio decode), 90 frames /
+> 3.75 s audio; see [out/ref2va_lineart/README.md](../out/ref2va_lineart/README.md)
+> and [ref2va_lineart_full20.mp4](../out/ref2va_lineart/ref2va_lineart_full20.mp4).
+
+> **Native self-contained inputs (`TODO_20`, 2026-12-25 decision).** Next goal:
+> put prompt + reference image/video/audio computation into the native C++/`rt`
+> executable, default precision BF16, multi-reference/audio and target 4-15s.
+> P0 is the missing operators + model parallelism. Current pieces: T2VA text and
+> I2VA image conditioning stream on XPU (BF16); Ref2VA video conditioning uses
+> the CUDA 4070 Ti Super (NF4) and diffusers VAE/layout/schedule. Memory:
+> Qwen3-VL is ~48 GiB BF16 / **36.64 GiB cinfba v4** (including the compressed
+> token embedding), still larger than 4xA750's
+> ~30 GiB, so host/disk layer streaming is required; text package 35.98 GiB +
+> DiT 26.92 GiB also exceeds 62 GiB host RAM, so model phases must unload/remap.
+> A/B budgets and the capacity report are in
+> [`RESEARCH_native_encoder_budgets.md`](RESEARCH_native_encoder_budgets.md).
+> **v1: A+tDP = text A (Ulysses) + vision temporal DP (tDP), P=2-8; text weights/
+> embedding replicated, token sequence split + merged via host QKV/O A2A, no text
+> all-reduce; vision has no TP, holds the full tower per card, splits at
+> temporal-patch planes (attention is per `h*w` segment, not across t), has no
+> vision all-reduce/A2A/KV exchange, and only does a final feature gather. VAE
+> encoders v1 all FP32, video decoder stays f16 (decoder unchanged), video encoder
+> uses oneDNN 3D convolution directly (no TF32). GQA operator verified (P=2-8,
+> partial/full groups, causal, 4xA750 bit-identical); it is now wired into the
+> native text tower. **Decision: all workloads use A+tDP; the text A and vision
+> tDP towers are implemented (2026-12-25); the native VAE encoders (2026-12-27)
+> and P0-4 encode phase are now in `rt`, with `--encode-phase --real` handing
+> off to the DiT/Ulysses phase in the same process (fixed-tensor validation in
+> [`PHASE_ENCODE.md`](PHASE_ENCODE.md)). The raw-request front-end remains P1;
+> text B and vision B are historical/comparison only.**
+> **Native Qwen3-VL towers (2026-12-25/26):** `src/qwen3vl_*` + `kernels/qwen.cl`
+> implement the 27-layer vision tower (tDP) and the 50-layer language tower
+> (text A); the GEMM weights now come from a cinfba scheme-B 12-bit **escape**
+> package (format v4, `out/qwen3vl_w.cinfba`, 36.64 GiB, 45.00M escapes /
+> 0.671 GiB sidecar, 12.2237 bpw; the token embedding is now cinfba too;
+> biases/norms/pos stay BF16).
+> Escape is lossless: the text tower now matches the BF16-weight tower
+> (T2VA 0.41%, I2VA 0.90%, Ref2VA 2.54%, all tight; the previous clamp package
+> was 0.50%/15.98%/5.85%).  Vision image pooler varies 5.15-5.93% across
+> processes (ordered list + LayerNorm input barrier + gemm_bf16 output barriers 5.457% both processes; within-process repeat bit-exact; BF16 5.3% inside),
+> 5.35% synthetic video, 5.16% 15s synthetic, 10.45% actual Ref2VA (BF16
+> 5.4%/5.4%/10.3%).  The first differing operator across processes is the
+> vision LayerNorm: a stale-cache read of its x input after the patch GEMM and
+> in-place pos add.  The regular command lists also needed
+> `ZE_COMMAND_LIST_FLAG_IN_ORDER`, and the oneDNN GEMM outputs needed range
+> barriers before/after the custom `k_bias`; with those the image is
+> bit-identical across processes (5.457%).  The multi-task video repeat still
+> differs.  The escape GEMM weights are exact (native qkv real dims match
+> the old expanded BF16 qkv with 0 worddiff); the only plain-auto worddiff is
+> the vision fc2 shape's gemmstone-vs-JIT-Xe implementation (46/54 words), but
+> switching the fc2 to plain BF16 left the image unchanged.  The 5.3 vs 5.46
+> difference is the vision LayerNorm stale-cache input read plus the more accurate `rope72` kernel.  The
+> end-to-end metric is chaotic (image P=4 59-77%, P=1 46-70%, Ref2VA 56-62%;
+> BF16-weight path 36-41%/21.8%/45-57%; HF SDPA→eager vision baseline 37-39%)
+> because the massive activations amplify the LayerNorm-cache/rope/run-state
+> difference; the tower tests are the precision checks.  See
+> [`QWEN3VL.md`](QWEN3VL.md) for the table, escape builder, commands and open
+> issues (vision LayerNorm/GEMM-output cache, end-to-end chaos, P=1→P=4 module
+> reload, embedding/phase manager).
+> **Step-1 vision attention measured (2026-12-25):** S=4032, 16 heads, D72 padded to
+> D128: 16 heads ~2.3 ms/layer, 96 head-segments ~12.6 ms/layer; effective 32-36
+> TF/s/card (padded 57-63). Replacing only attention gives provisional tDP W1/W2
+> 2.87/12.16 s; text allreduce is still the W2 dominant term. See
+> `RESEARCH_vision_temporal_dp.md` §5.4.
+> **Step-1 collectives measured (2026-12-25):** vision gather W1/W2 22.7/131.6 ms;
+> text allreduce host-sum AVX2 NT 1.64/8.46 s for 100 calls (scalar 1.71/8.81;
+> copy-only 0.91/5.13 s). AVX2 regular stores give no gain; AVX2 + non-temporal
+> stores cut host sum from ~27 to ~23.5 ms, still memory-bound. The host path is
+> additive (no D2H/H2D overlap), and ~16 threads is enough. Old 0.70/4.10 s models
+> are low by ~2.1-2.4x. Provisional tDP W1/W2 3.81/16.55 s; text A A2A measured
+> 225/1,182 ms (text+vision 352/1,921 ms), so A W1/W2 ~5.55/12.93 s. **A+tDP
+> is better: W1/W2 ~5.45/12.32 s (A is dominated; vision gather replaces vision
+> A2A). Final decision: all workloads A+tDP** (W1 tDP is faster but not chosen).
+> See `RESEARCH_vision_temporal_dp.md` §5.5/§5.7.
+> 15s T2VA target alone now measured at 26.69 GiB / 90.5 s per step; **v1 does
+> not support 15s target + 15s reference**; future TODO adds cards and
+> latent-resident cinfba. Multi-ref/audio runtime layout is P1; FFmpeg is invoked
+> by a preprocessing script, not linked. See
+> [`RESEARCH_native_input_encoders.md`](RESEARCH_native_input_encoders.md),
+> [`RESEARCH_vision_temporal_dp.md`](RESEARCH_vision_temporal_dp.md),
+> [`SPEC_gqa_attention.md`](SPEC_gqa_attention.md),
+> [`GQA_ATTN.md`](GQA_ATTN.md),
+> [`TODO_20_self_contained_inputs.md`](TODO_20_self_contained_inputs.md) §11/§12.
+
+> **Native video VAE encoder (`TODO_20` P0-3, 2026-12-27).** `src/vae_encode.*`
+> + `kernels/vae_enc.cl` implement the released causal 3D CNN **video** encoder
+> (`encoder.*` + `quant_conv.*`) in **FP32**: oneDNN direct 3D convolution,
+> reflected spatial padding, per-frame GroupNorm+SiLU, ResnetBlock3d/Downsample3d,
+> the official `clip_length=17` / `token_drop=3` temporal chunks, the 256/64
+> spatial tiling + `_stitch_tiles` blend, posterior sample(seed=42) -> fp16 ->
+> latent normalization.  The independent `(clip,tile)` units run over 4 cards;
+> outputs for P=1 and P=4 are bitwise identical (keyframe and 22-frame checks).
+> The fixed-tensor entry is `build/vae_encoder_test`; `test/vae_encoder_refs.sh`
+> runs the checked-in keyframe/video22/video90 fixtures.  Against the FP32 CPU
+> diffusers reference the keyframe matches at latent rel 1.85e-5 (moments
+> 5.61e-7); the CUDA FP32 reference itself differs from CPU by 6.74e-3, and the
+> native output is within that spread.  The full 90x768x1344 Ref2VA reference
+> runs on 4 cards in ~54 s encode (168 units; ~7.38 GiB/card observed) and
+> matches the stored CUDA reference latent at rel 5.24e-3.  `rt` phase
+> integration remains open; details and tolerance discussion are in
+> [`VAE_ENCODER.md`](VAE_ENCODER.md).  The audio encoder is now implemented as
+> well (see the next note).
+
+> **Native audio VAE encoder (`TODO_20` P0-3, 2026-12-27).** `src/audio_encode.*`
+> + `kernels/audio.cl` implement the released FP32 DAC-lineage Conv1d trunk
+> (weight_norm folding, Snake1d, dilation 1/3/9 residual units, stride
+> 2/4/4/5/5 downsample), the causal-attention + GeGLU `pre_block` (host FP32) and
+> `mean_proj`, with the model's right-pad-to-800 / stereo batch semantics.  The
+> fixed-tensor entry is `build/audio_encoder_test`; `test/audio_encoder_refs.sh`
+> runs the 3.75 s example soundtrack and a 15 s repeated case against CPU and
+> CUDA diffusers references.  Native matches the CPU-FP32 reference at mean rel
+> 2.0e-6 (example1) / 3.85e-6 (15 s); the CUDA reference itself differs from CPU
+> by 1.56e-3 / 2.24e-3 for those waveforms.  One A750 is used for the Conv1d trunk;
+> `pre_block` runs on the host.  The 15 s case encodes in ~5.8 s (~4.3 s Conv1d,
+> ~0.54 s pre_block).  Media decode/resample and `rt` phase integration remain
+> open.  Details are in [`AUDIO_ENCODER.md`](AUDIO_ENCODER.md).
+
 > **Cache warm + step0 host warm (`TODO_16`, 2026-12-19).** Cache warm now
 > streams through the existing pinned fetch ring (host memcpy + async copy-queue
 > H2D), and a mapped `--weight-pkg` is page-cache/PTE-warmed from a background
@@ -82,6 +366,39 @@
 > `RT_NO_WARM_PIN=1` restores pageable cache warm. Details and logs in
 > [`TODO_16_cache_warm_parallel.md`](TODO_16_cache_warm_parallel.md).
 
+> **Community H3 LoRA (2026-12-21, `TODO_17`).** `--real` now accepts one
+> safetensors adapter via `--lora <path[:strength]>` and applies it as a runtime
+> side branch, without merging into the base checkpoint: block/refiner
+> QKV/out/fc1/fc2 add `strength * (alpha / rank) * B @ (A @ x)` to the base
+> GEMM output, and `BlockAdaLN`/`FinalAdaLN` deltas are computed on the host for
+> the run's timesteps and added in pre-fold / pre-bias space. The base
+> `--adaln-pkg` remains base-only; v1 does not write a per-LoRA AdaLN package.
+> The host parser detects `H3_NATIVE`, `MUSUBI_KOHYA`, `DIFFSYNTH_PEFT`
+> (per-head QKV + fc1 swap) and `DIFFUSERS_PEFT` (split `to_q/k/v`) from the key
+> envelope, applies the canonical row transforms, reads per-module or metadata
+> alpha, and prints the plan with `--lora-inspect`. Auto compute preserves F32
+> factors, otherwise BF16. `run_t2va_sglang.sh` accepts `LORA=/path` plus the
+> optional `LORA_STRENGTH`, `LORA_QKV_LAYOUT` and `LORA_COMPUTE` overrides.
+>
+> v1 is one adapter and supports block/refiner QKV/out/fc1/fc2 plus
+> `BlockAdaLN`/`FinalAdaLN`. Standalone patch/context/time/head targets are
+> rejected rather than silently ignored; `--lora-delta-dtype bf16` and the
+> canonical manifest are not implemented yet. `--lora-qkv-layout` is a
+> declaration, not an override: it must match the envelope's unique inference
+> (or the envelope must be ambiguous); a conflict errors. The provided
+> `minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` is H3_NATIVE
+> (624 keys, 208 modules, rank 128 with a fused rank-384 block-diagonal QKV,
+> 1.865 GiB host factors, 35.9 MiB max slot). `strength=0` is bitwise identical
+> to base. Four synthetic dialects representing the same rank-1 LoRA produce
+> bitwise-identical `x_out`; the T1 full 50-block strength-1 step took 32.8 s
+> (step 21.6 s; LoRA layer 359.7 ms/layer vs the base 49-step reference
+> 321.5 ms/layer, +12 %; the block-diagonal fused QKV is currently kept as one
+> rank-384 group). The host cinfba AdaLN decode used by
+> `RT_ADALN_GPU_DECODE=0` was fixed for a strict-aliasing UB (the generated
+> bf16 words are now read through `memcpy`), which had shown up as
+> optimization-dependent NaNs in the host assembly path.
+> Details and the P1/P2 list are in [`TODO_17_h3_lora.md`](TODO_17_h3_lora.md).
+
 > **VAE decode (2026-12-12).** The last Python stage — the visual VAE's 36-layer ViT decoder
 > and the audio VAE — now runs in `rt/`: fp16 GEMMs on resident weights, a 36-block driver,
 > and the denoiser's attention kernel reused with the 64-dim heads zero-padded to 128
@@ -93,13 +410,17 @@
 > ([`TODO_10_attn_rne_denoiser.md`](TODO_10_attn_rne_denoiser.md)): `split_combine` and both
 > combine kernels no longer take an `rne` flag, and the RNE 49-step ladder is
 > `fixtures/h3/case-I2VA/rt_ladder49_p3_rne`.
-> **The whole VAE decode runs in `rt` now** (2026-12-12). Video: 28 tiles x 11 clips, temporal blend on
+> **The whole VAE decode runs in `rt` now** (2026-12-12). Video: 28 tiles x 11 clips is the
+> 768×1344 instance; the driver now derives the reference `_split_tiles(axis, 256, 64)`
+> plan from any target latent (each axis ≥256 px). Temporal blend on
 > the card, the reference's spatial stitch on the host — **21.9-22.0 s** on 3 cards (pass-level
 > scheduling, 2 clips per block pass, D64 attention, pad kernels writing the attention planes
 > directly) for 79.95 dB vs the fp32 reference (98.70 % of 8-bit pixels identical; two runs of the
 > same binary are byte-identical). Audio: the BigVGAN decoder (`dec_in_proj` -> 7
 > upsamplers -> 21 AMPBlocks -> alias-free SnakeBeta -> `conv_post`), all f32, **2.5-2.8 s**
-> end-to-end including the one-time runner init, for **119.72 dB** SNR vs the fp32 reference. Run
+> end-to-end including the one-time runner init, for **119.72 dB** SNR vs the fp32 reference.
+> The audio stage and alias-free buffers are sized from the target latent count (the 320-latent /
+> 8 s case is the default; 405- and 603-latent target audio were also verified). Run
 > `build/vae_m4_test <vae_dir> <x_out_48.npy> <out_dir> 3 ../out/vae_ref` (set `VAE_AUDIO_DIR`,
 > `VAE_AUDIO_LATENTS`, `VAE_AUDIO_REF` to decode/compare audio); plan and numbers in
 > [`RESEARCH_vae_decode.md`](RESEARCH_vae_decode.md) §17-§18 and
@@ -158,6 +479,12 @@ launch path.
   the split scheme: `whole` is the pre-split reference (~11 ms/layer slower) and
   `chain` is the bit-identical variant used to cross-check the reduce
   (`split(N)` is ~1 bf16 ULP off `whole` because the summation order differs).
+* **GQA attention (Qwen3-VL text)**: the `SPEC_gqa_attention.md` v1 core is now a
+  separate operator (`src/gqa_attn.*`, `kernels/gqa_pack.cl`, device kernel
+  `cheapattention-intel-xe_hpg/release/xe_hpg/out_gqa/gqa_whole_def.bin`); see
+  [`GQA_ATTN.md`](GQA_ATTN.md). It is wired into the native Qwen3-VL text tower
+  (`src/qwen3vl_text.cpp`) and, through the P0-4 encode phase, into `rt`; it is
+  still not a DiT `CardRun` block.
 * **GEMM**: the latest cinfba-escape gemmstone kernel
   (`bench_cinfba_escape_qkv_out.sh` token), executed by oneDNN on a **Level Zero
   engine built from the runtime's own driver/device/context/command list**, with
@@ -168,227 +495,27 @@ launch path.
   never computes and copies at the same time; cards run independently and only
   meet at the two A2A rendezvous points.
 
-## Build
-
-```bash
-# oneDNN with the Level Zero runtime + the gemmstone kernel-override hook
-cmake -S third_party/oneDNN -B build/onednn-ze -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DDNNL_GPU_RUNTIME=ZE -DDNNL_GPU_VENDOR=INTEL \
-      -DONEDNN_BUILD_GRAPH=OFF -DONEDNN_DEV_MODE=ON \
-      -DDNNL_BUILD_TESTS=OFF -DDNNL_BUILD_EXAMPLES=OFF
-ninja -C build/onednn-ze dnnl
-
-cd rt
-source /opt/intel/oneapi/setvars.sh
-make attn-bins        # D128/D64 nGEN binaries from third_party/cheapattention-intel
-make kernels          # ocloc: rt/build/kernels/pack_dg2.bin
-make -j               # build/rt, build/pack_test, build/attn_test
-```
-
 ## Run
 
+The real DiT/VAE path is the only runtime path.  The normal entry points are the
+wrappers (for example `run_t2va_sglang.sh` and `run_ref2va_lineart.sh`) or direct
+`--case`/input-pack invocations documented in [`REAL_INPUT.md`](REAL_INPUT.md).
+
 ```bash
 source /opt/intel/oneapi/setvars.sh
 
-# design point: 3 cards, S=32768, 50 resident layers, 1 layer measured
-./build/rt --cards 3 --seq 32768 --layers 1 --steps 1 --resident 50 --warmup 1
+# real generation: see the wrappers (packages/VAE/LoRA defaults are in them)
+./run_t2va_sglang.sh
+./run_ref2va_lineart.sh
 
-# quick variant: 4 resident layers with the design's 26.5% cache hit
-./build/rt --cards 3 --seq 32768 --layers 2 --steps 1 --resident 4 --cache-gib 0.6 --warmup 1
-
-# correctness: P=1 vs P=3, bitwise (the QKV A2A codec is on by default)
-./build/rt --cards 1 --seq 4096 --layers 1 --steps 1 --resident 1 --warmup 1 --out /tmp/c1
-./build/rt --cards 3 --seq 4096 --layers 1 --steps 1 --resident 1 --warmup 1 --out /tmp/c3
-python3 test/compare.py /tmp/c1/y_p1.bin /tmp/c3/y_p3.bin
-
-# codec-off reference for that A/B (must be bitwise identical to the default path)
-RT_QKV_CINFBA=0 ./build/rt --cards 3 --seq 4096 --layers 1 --steps 1 --resident 1 --warmup 1 --out /tmp/c3_off
-python3 test/compare.py /tmp/c3/y_p3.bin /tmp/c3_off/y_p3.bin
+# standalone utility/front-end modes
+./build/rt --pkg-info ../out/pkg_t2va_a49.cinfba
+./build/rt --encode-phase --media-pack media_pack --encode-out out/encode_pack
 ```
 
-Useful flags: `--vram`, `--cache-gib`, `--chunk`, `--attn-segments` (default 4 —
-4 independent key-range partials reduced by `attn_combine`; `1` = the single
-`whole` dispatch, compat/A-B only), `--weight-scale`, `--input-scale`, `--out`, `--bins`,
-`--attn-bins`; the QKV-only A2A cinfba codec is on by default, and
-`--no-qkv-cinfba` (or `RT_QKV_CINFBA=0`) disables it.
-Diagnostics (env): `RT_QKV_CINFBA=0` (disable the default-on QKV codec),
-`RT_QKV_H=59` (force one H instead of the 50×3 table; the default is the table from the
-real histograms),
-`RT_QKV_HIST=1` (research QKV exponent histograms, see `RESEARCH_a2a_cinfba.md` §3),
-`RT_ADALN_CINFBA=1` (force the cinfba-12 AdaLN cache when GPU decode is disabled; the
-default GPU decode path enables cinfba itself),
-`RT_ADALN_VEC=1` (optional 8-wide f32-table norm/gate kernels, default off; GPU decode
-forces them; saves ~50 ms/step, bitwise),
-`RT_ADALN_GPU_DECODE=1` (default on: host encode + GPU decode-to-table, per-step active-row
-cinfba package + per-layer decode, forces the vectorized f32 norm/gate kernels, implies
-cinfba; set `0` to disable and fall back to the bf16 cache + host f32 table unless
-`RT_ADALN_CINFBA=1`),
-`RT_ADALN_GPU_ENCODE=1` (experimental GPU encoding of the bf16 cache after precompute; the
-simple per-layer transfer is currently slower than the host encoder; default off; with the
-default GPU decode this runs GPU encode+GPU decode, set `RT_ADALN_GPU_DECODE=0` to isolate),
-`RT_DUMP_ADALN_CACHE=<path>` (write the raw bf16 AdaLN cache + `.json` geometry),
-`RT_ADALN_DUMP_ONLY=1` (exit after the AdaLN precompute/compression),
-`RT_ADALN_CACHE_ONLY=1` (exit after checkpoint release with the AdaLN cache resident),
-`RT_DUMP_STAGE=1`, `RT_DEBUG_GEMM=1`, `RT_TRACE=1`,
-`RT_ATTN_SCHEME=chain` (the old first/middle/middle/last chain, A/B only),
-`RT_ATTN_BARRIER=0` (drop the inter-segment barrier — only meaningful with
-`chain`, and the result is then not reproducible), `--dump-planes`,
-`--dump-inter`.
-VAE / FFN diagnostics (`VAE_SKIP`, `VAE_JIT_*`, `VAE_NORM_SEQ`, `VAE_SLEEP_US`,
-`RT_GEMM_RANGE_BARRIER`, …) are also environment variables, default off; the full
-index is in [`SUSPECT_vae_ffn_staleness.md`](SUSPECT_vae_ffn_staleness.md) §5.
-VAE decode path switches (A/B): `VAE_ATTN=d128` (padded D128 instead of the default
-D64), `VAE_PAD=pack` (old qkv + pack kernels instead of the direct-to-plane pads),
-`VAE_NORM_VEC=0` (scalar-store norm), `RT_FFN1_TOKEN=0` (disable the tail-pass w1
-token). VAE image cache: `--vae-image PATH` / `VAE_IMAGE=<path>`; `RT_VAE_CHECKSUM=1`
-verifies the stored payload checksum on load.
-
-**INT8-QK attention research dump.** `QK8_DUMP_DIR=<base>` with
-`QK8_DUMP_LAYERS=0,1` (or `QK8_DUMP_LAYER=0`) and optional
-`QK8_DUMP_STEPS=0,1` (or `QK8_DUMP_STEP=0`; unset = every step) makes the real
-path write, for each selected `(step, layer, card)`,
-`<base>/stepSSS_layerLLL_cardC/{q,k,v,o}_planes.bin` plus `meta.json`.  The q/k/v
-files are the packed bf16 attention planes the kernel reads after
-`h2d_qkv(layer)`; o is the bf16 output plane after attention.  Layout, token
-ranges and head mapping follow the spec at
-[`../cheapattention-intel-xe_hpg/qk8/H3_QK8_DUMP_SPEC.md`](../cheapattention-intel-xe_hpg/qk8/H3_QK8_DUMP_SPEC.md).
-Only the selected layers need to run, e.g.:
-
-```bash
-QK8_DUMP_DIR=/path/to/h3_dump QK8_DUMP_LAYERS=0,1 QK8_DUMP_STEPS=0,1 \
-  ./build/rt --real --cards 3 --resident 2 --blocks 2 --nsteps 2 --step 0 \
-  --real-out /tmp/qk8_real_out
-```
-
-## Measured (3 × A750, 8 GiB, S=32768, 1 layer)
-
-Per-card breakdown (card 0/1/2, ms/layer), `--resident 50` (design config, cache
-hit 14.5 %, 494 MB/layer fetched from host), median of 3 runs.  This config runs
-a single layer after a warmup of the *same* layer, so its fetch row re-fetches a
-warm range — see the 50-distinct-layer table below for the steady state:
-
-| op | `--attn-segments 1` (whole) | `--attn-segments 4` (default) |
-|---|---:|---:|
-| fetch weights (host -> VRAM) | 75.2 | 73.4 |
-| QKV GEMM + cast | 38.8 | 38.8 |
-| pack A2A planes (GPU) | 3.5 | 3.5 |
-| D2H QKV (tx) | 29.4 | 29.4 |
-| rendezvous wait | 1.3 | 2.6 |
-| H2D QKV (rx) | 34.0 | 34.0 |
-| attention | 169.6 | **149.4** |
-| O A2A (d2h + wait + h2d) | 10.4 + 1.1 + 11.8 | 10.4 + 0.2 + 11.8 |
-| out GEMM + cast | 12.7 | 12.7 |
-| FFN (gate/up, silu, down) | 75.2 | 75.1 |
-| **layer (mean over cards)** | **466.3** | **442.2** |
-| **layer (max over cards)** | **470.9** | **447.0** |
-| **50-layer step** | **23.55 s** | **22.35 s** |
-| **30 steps** | **11.77 min** | **11.17 min** |
-
-The default attention is 4 independent 256-tile partials (`prod_first_uc.bin`
-dispatched 4× into 4 checkpoint slots, no ordering between them) plus one
-`attn_combine` pass per head that reduces them (`kernels/pack.cl`): 5.6 ms/layer
-of extra traffic for 4 slots read once (1.3 GB/layer at 236 GB/s).  It is
-deterministic (3 runs give a byte-identical `y_p3.bin`) and it is 11.4 ms/layer
-faster than the chained variant (`RT_ATTN_SCHEME=chain`: attn 160.8, layer 453.9
-mean / 458.6 max, 30 steps 11.47 min) and 24 ms faster than one `whole`
-dispatch.  Segment counts 4 and 8 measure the same (attn 149.1 vs 149.4); 2 is
-worse (154.6) because an 8 MiB K/V window per segment no longer fits the cache
-well.  4 stays the design point — it is the 4 MiB-per-segment H2D granularity
-D3 wants.
-
-The design's P=3 number is 402.4 ms/layer (+5 % = 422.5), 10.64 min/30 steps.
-If the model's R is made consistent with the v1 rule (TX and RX serialised, the
-same assumption as its own §3.2 note) the predicted layer is
-`271 + (131 + 629 MB / 6.5 GB/s) = 499 ms`; the runtime is at 442–471 ms because
-the A2A copies actually run at 7–14 GB/s, not 6.5.
-The gap is almost exactly the copy side: the model's R (131.1 ms) assumes a
-full-duplex link and only counts RX, while this version serialises TX and RX
-(29.4 + 34.0 + 22.2 = 85.6 ms) and fetches 494 MB instead of 428 MB (lower cache
-hit, see below).  C itself is ~290 ms vs the model's 271 ms; the attention is
-now 149 ms, i.e. **faster than the 4-segment rate the model assumes** (161 ms).
-
-**That "serialised TX/RX" is not a scheduling bug — the card cannot do better**
-(measured 2026-12-08, [`TODO_03_txrx_overlap.md`](TODO_03_txrx_overlap.md)):
-d2h and h2d on separate queues, or shader-vs-blitter, or 2 MiB vs 152 MiB chunks
-are all exactly additive, and two same-direction copies are additive too, while
-`d2d` runs at 207 GB/s.  The per-card host path is one ~10.5 GB/s budget shared
-by both directions (three cards at once each still get 10.5), so the A2A copy is
-already within 3.7 ms of its floor (85.4 measured vs 81.7 at 10.79/9.80 GB/s).
-The fetch is the one copy that is *not* at the floor: a layer that was never
-fetched before costs **80–90 ms (5.5–6.2 GB/s) for 494 MB** — pinning the source
-(`RT_PIN_GIB`) gives 53 ms / 9.6 GB/s, i.e. **−33 ms per layer (−6.9 %)**, the
-largest measured win left on the copy side.  Per-layer fetch averages are very
-sensitive to which range is being fetched (the same 1-layer config measures
-54.9 ms when the measured layer repeats the warmup fetch, 86–92 when it does
-not), so A/B this with `--warmup 0` and distinct layers.
-
-### Design point in steady state: 50 distinct layers
-
-`--cards 3 --seq 32768 --layers 50 --steps 1 --resident 50 --warmup 0`, so every
-layer fetches a range that was not touched before.  Both columns are the *same
-binary* with only `RT_NO_PIN_RING` changed, so the delta is the ring and nothing
-else (the table above is an older single-layer snapshot taken with a different
-build and config; it is not directly comparable to this one):
-
-| op (ms/layer) | pageable + THP | pinned ring |
-|---|---:|---:|
-| fetch weights | 91.6 | **52.1** |
-| norm1/norm2 + adaLN | 1.7 | 1.7 |
-| QKV GEMM | 33.9 | 33.9 |
-| QK-RMSNorm + RoPE | 2.4 | 2.4 |
-| pack A2A planes | 3.5 | 3.5 |
-| D2H QKV | 29.3 | 29.3 |
-| rendezvous wait | 1.0 | 2.8 |
-| H2D QKV | 34.1 | 34.0 |
-| attention (incl. the O d2h, hidden) | 149.3 | 149.5 |
-| O A2A (d2h + wait + h2d) | 0.3 + 0.1 + 11.9 | 0.4 + 0.1 + 11.9 |
-| out GEMM | 12.9 | 13.2 |
-| FFN | 68.5 | 68.2 |
-| gated residuals | 2.8 | 2.8 |
-| **layer (max over cards)** | **441.2** | **405.5** |
-| **50-layer step** | **22.06 s** | **20.27 s** |
-| **30 steps** | **11.03 min** | **10.14 min** |
-
-**−35.8 ms/layer (−8.1 %)**.
-
-* The O-direction d2h row is small because those copies now run inside
-  `attention`: each pair of heads' O planes goes to the peers' host staging while
-  the next pair's partials run on the XMX, hiding 10.8 ms of copy (attention
-  150.1 → 149.5, d2h 10.4 → 0.4).
-* The ring is 2 × 494 MB of *host* memory per card (no VRAM), on by default
-  (`RT_NO_PIN_RING=1` falls back to the pageable path).  A host thread copies
-  layer l+1's miss window into it while `attention` runs — the one long phase
-  with no host traffic; issuing that copy right after the fetch instead puts it
-  next to the qkv GEMM and the A2A copies and costs +10 ms qkv / +8 ms h2d on this
-  DRAM-bound machine (the 8-layer point measures 501 ms that way vs 476 ms).  The
-  producer takes 72–86 ms per layer on one core, the fetch lands at the 9.6 GB/s
-  pinned ceiling, and the mean ring wait over 50 layers is 1.2–1.7 ms — only the
-  first fill shows.
-* Both columns also include the QKV/FFN work below (the GEMM writes bf16 instead
-  of f32 + a cast kernel), so they are ~15 ms lower than the `--layers 1`
-  snapshot at the top, which predates it.
-
-The 50-layer output is **bitwise identical** to the pageable path (352 MB), the
-O-overlap switch is bitwise identical on/off, and the P=1/P=3 A2A planes are
-unchanged (`test/compare_planes.py`).
-
-**Against the v4 model's P=3 prediction** (now that the layer is a complete H3
-block): model `C+R = 402.4 ms` + 5 % = 422.5; measured **405.2 ms**, i.e. 0.7 %
-off the floor and 4 % under the planning number.  The two halves err in opposite
-directions — C is +3.7 ms because the model does not price pack/QK-RoPE/norm/
-residual (10.3 ms of work, offset by an 11.8 ms faster attention), and R is
-−3.8 ms because the pinned fetch and the hidden O d2h are worth more than the
-full-duplex assumption the model makes for QKV.  Full table:
-[`RECONCILE_v4_model.md`](RECONCILE_v4_model.md).
-
-Sweep (same config, `--resident 4 --cache-gib 0.6`, i.e. the design's 26.5 %
-hit, measured with the single-dispatch `whole` kernel):
-
-| P | layer ms | 30 steps min | v4 model layer | v4 model 30 steps |
-|---:|---:|---:|---:|---:|
-| 1 | 934.8 | 23.37 | — | — |
-| 2 | 589.7 | 14.74 | 569.2 | 14.30 |
-| 3 | 451.2 | 11.28 | 422.5 | 10.64 |
+Packages, real models, input packs, VAE/audio decode, LoRA and the noise policy
+flags are described in [`REAL_INPUT.md`](REAL_INPUT.md), [`INPUT_PACK.md`](INPUT_PACK.md)
+and [`MEDIA_PACK.md`](MEDIA_PACK.md).
 
 ## Correctness
 
@@ -405,15 +532,6 @@ hit, measured with the single-dispatch `whole` kernel):
   split-vs-whole differs by at most one bf16 ULP (`max|diff|` 1.2e-4 at S=8192,
   6.1e-5 at S=32768).  With `--scheme chain` the segmented result is
   **bit-identical** to `whole` instead (the checkpoint chain is exact fp32).
-* `--dump-planes` — after the host-staged A2A, every head's Q/K/V plane and the
-  O planes are **bitwise identical** to a P=1 run (verified for all 56 heads,
-  `test/compare_planes.py`).
-* End to end, one layer at S=4096/8192/32768 with the same seed and weights:
-  **P=1 and P=3 outputs are bitwise identical** (`test/compare.py`), including
-  the full-size run (176,160,768 values).
-* Three runs of the design point (`--attn-segments 4`, P=3, S=32768) produce a
-  **byte-identical `y_p3.bin`** — the whole runtime, not just the kernel, is
-  reproducible across processes.
 
 Level Zero details that cost real debugging time and are now encoded in the
 runtime:
@@ -425,7 +543,7 @@ runtime:
   the same engine.  The 4-segment attention hands an fp32 checkpoint from one
   dispatch to the next, so the segments need a `zeCommandListAppendBarrier`
   between them (`src/attn.cpp`) — without it the next segment reads a
-  half-written accumulator (see the v1.x experiments).  The real-input path hit
+  half-written accumulator.  The real-input path hit
   the same thing in `real_heads()`: the output-head norm (`rms_ada_rows`) and
   the bf16→f32 cast that reads it are two dispatches, and when the norm grid is
   small enough to fit one wave (~640 rows and below) the cast work-groups start
@@ -450,150 +568,6 @@ runtime:
   [`RESEARCH_vae_decode.md`](RESEARCH_vae_decode.md) §16.10; full evidence chain in
   [`SUSPECT_vae_ffn_staleness.md`](SUSPECT_vae_ffn_staleness.md).
 
-## v1.x experiments (measured, mostly negative)
-
-1. **4-segment attention** (`--attn-segments 4`): **fixed, and the default.**
-   The old code was non-deterministic because two kernel dispatches on one
-   Level Zero command list are not ordered against each other: `middle`/`last`
-   start by loading the fp32 O accumulator and the m/l checkpoint that the
-   previous segment stored, and during the dispatch overlap some workgroups read
-   a half-written one.  At S=8192 (128 workgroups) that corrupts 24–34 of the
-   128 query blocks by up to ~50 % of the value, differently on every run.  The
-   fix is a `zeCommandListAppendBarrier` between the segments (and between
-   heads, which reuse the same checkpoint buffer) plus dropping the per-head
-   `fill_zero` of the checkpoint, which was dead work *and* unordered against
-   the running kernels.  With the barrier, 4 segments and the `whole` kernel
-   produce a **bit-identical** `o` plane (the checkpoint is exact fp32, so the
-   segmented chain performs exactly the same arithmetic as one dispatch).
-   Cost: the barrier removes the inter-segment overlap, attention 160.8 ms vs
-   138.6 ms unbarriered and 169.6 ms for `whole` — i.e. the earlier
-   "136.6 vs 160.5, -24 ms/layer" was mostly the overlap that the race was
-   exploiting, and the honest win of segmenting is ~9 ms/layer (-1.9 %):
-   layer 453.9 vs 466.3 ms, 30 steps 11.47 vs 11.77 min.  Getting the rest back
-   needs a dependency-free split (per-segment partial O + a separate combine
-   pass) — see
-   [`TODO_01_attn_checkpoint.md`](TODO_01_attn_checkpoint.md) §8.
-   `RT_ATTN_BARRIER=0` restores the old behaviour for A/B measurement only.
-   **v1.2** then removed the dependency itself: the segments are now 4
-   independent `first` dispatches, each into its own checkpoint slot, reduced by
-   one `attn_combine` pass per head (`kernels/pack.cl`), so nothing has to be
-   ordered and the dispatches overlap again — attention 160.8 → **149.4 ms**,
-   layer 453.9 → 442.2 ms.  The reduction costs 5.6 ms/layer of extra reads
-   (4 slots instead of 1) and needs 2 × segments × 16.5 MiB of checkpoint
-   buffers (134 MB at S=32768, two heads ping-ponging so a head's reduce can
-   overlap the next head's partials).  It is no longer bit-identical to `whole`
-   (the summation order differs: ≤1 bf16 ULP), whereas the chained scheme is;
-   `RT_ATTN_SCHEME=chain` keeps the bit-identical variant.
-2. **Same-card compute/copy overlap** (`--overlap-fetch`): the next layer's
-   weight stream (494 MB) is fetched on a second, copy-only queue (queue group
-   1 on DG2) while the current layer computes, with a double-buffered
-   `w_scratch`.  The fetch does disappear from the timeline (`fetch 0.0 ms`),
-   but the compute slows by almost exactly the same amount (`qkv` 38.8 → 83.6
-   ms when issued at the layer start; `pack`/`h2d`/`attn` absorb it when issued
-   later), so the layer time is unchanged (456 → 455–461 ms).  This is the same
-   "same-card copy is additive" effect the P2P research measured
-   (`research/ngen_on_vulkan/P2P_CONCURRENCY.md` §11): the copy engine shares
-   the memory/L3 path with compute.  With a smaller cache (2.5 GiB, 8 resident
-   layers) the layer is 424 ms, but that comes from fetching less, not from
-   hiding it.  The flag stays available; on hardware where the copy path is
-   really separate it should pay off.
-3. **VRAM is the binding constraint at 8 GiB.**  The fixed buffers (attention
-   planes 456 MB, local QKV 470 MB, f32 GEMM outputs, O gather, staging) are
-   3.67 GiB/card, so the static weight cache is only 3.9 GiB → 14.5 % hit and
-   494 MB fetched per layer.  The design's 26.5 % assumed a 292 MiB activation
-   peak; with the attention planes alone at 456 MB that is not reachable on an
-   8 GiB card.  Double-buffering the weight scratch for overlap costs another
-   578 MB and pushes the hit to 11.6 %.
-4. **TX/RX overlap** (`test/txrx_test.cpp`, see
-   [`TODO_03_txrx_overlap.md`](TODO_03_txrx_overlap.md)): **negative**.  d2h on
-   the main queue + h2d on the copy-only queue is 30.5 ms vs 30.3 ms serial for
-   152 MiB each way; two d2h copies are additive (29.8 vs 2 × 14.8); a shader
-   copy on the compute engine hits 10 GB/s and is *also* additive against the
-   blitter; `d2d` is 207 GB/s and costs nothing alongside an h2d.  The budget is
-   per card (three cards at once still get 10.7 each) and it is one pipe for both
-   directions, so head-level pipelining cannot help — the A2A copy is 3.7 ms from
-   its floor.  The same probe prices the fetch: pageable+THP 5.5–6.2 GB/s vs
-   pinned 9.6 GB/s — that became the pinned ring below (−38.5 ms/layer).
-
-## Things the first version deliberately does not do
-
-1. **No compute/copy overlap** (the v1 rule) — and `--overlap-fetch` exists but
-   is neutral on this machine (see the experiments below).  Tx and Rx are
-   serialised too, so the copy budget here is larger than the design's
-   full-duplex R.
-2. **The layer is now a real H3 block** (the one deliberate omission that was
-   left, and the last piece needed to compare op-by-op with the model):
-   `norm1·(1+scale)+shift -> QKV -> QK-RMSNorm -> 3-axis RoPE -> A2A ->
-   attention -> A2A -> out -> x+gate·a`, then the same around the SwiGLU FFN.
-   Cost **+6.8 ms/layer** (norm 1.7, QK-norm+RoPE 2.4, residuals 2.8), all three
-   kernels bit-exact against CPU references.  Only the position ids are synthetic
-   (the runtime has no packed sequence).  See
-   [`TODO_06_h3_block.md`](TODO_06_h3_block.md).
-3. **Attention is 4 independent 256-tile partials plus a reduce pass**
-   (`--attn-segments 4`, the default, deterministic).  It is 20 ms/layer faster
-   than one `whole` dispatch; the chained variant, which has to serialise the
-   segments on its checkpoint, is 12 ms slower than this one.
-4. **Weight streaming: pageable reservoir + a pinned staging ring.**  The 26.92
-   GiB reservoir cannot be pinned (8 GiB `RLIMIT_MEMLOCK`, and one
-   `zeMemAllocHost` above ~3 GiB is refused), so it stays pageable+THP and a host
-   thread stages each layer's 494 MB miss window through 2 × 494 MB of pinned
-   memory, one layer ahead.  That is worth **~35 ms/layer** at the current design
-   point (fetch 88.4 → 51.7 ms); `RT_NO_PIN_RING=1` restores the pageable fetch.
-   [`TODO_03_txrx_overlap.md`](TODO_03_txrx_overlap.md) §4 has the A/B.
-5. **Cache hit is 16.0%, not 26.5%**, because this implementation's activation
-   buffers (full local QKV, attention planes, O gather) are ~3.4 GiB/card versus
-   the design's 292 MiB "act_peak" — the GEMM intermediates are bf16 now and the
-   cache prefix is packed to 64 KiB, which bought back 1.5 points.  Chunking the
-   QKV/O activations would recover most of the rest for ~1 ms.
-6. **No P2P** — host staging only, as specified.
-7. The oneDNN gemmstone debug print `[GEMM-BO-HOST] ...` comes from the bench
-   build; filter stderr when scripting.
-
-## Next
-
-0. ~~Attention ABI~~ — **done**: the partials export the raw per-token
-   denominator (`den`) that `finish()` normalizes with, and `attn_combine` uses
-   `Σ α_j den_j[token]`.  split(2/4/8) vs `whole` = 1.01/1.01/1.02 ULP mean,
-   P=1 vs P=3 bitwise at S=4096/8192/32768, `whole` unchanged bitwise, and no
-   measurable cost (attn 149.9 ms, layer 441 ms).  See
-   [`TODO_02_den_export.md`](TODO_02_den_export.md).  (The old "one-slot
-   self-test" was invalid: `whole` and `first` have different `stateWidth` in
-   the generator.)
-1. **TX/RX overlap — closed, negative.**  `test/txrx_test.cpp` shows d2h+h2d is
-   additive on this card whatever the queue, engine or chunk size, and the A2A
-   copy is already 3.7 ms from the hardware floor (85.4 vs 81.7 ms).  Do not
-   spend the day on head-level pipelining; see
-   [`TODO_03_txrx_overlap.md`](TODO_03_txrx_overlap.md).
-2. ~~Pinned fetch ring~~ — **done**: 2 × 494 MB per card, filled one layer
-   ahead by a host thread during `attention`; fetch 88.4 → 51.7 ms at the current
-   design point, output bitwise identical.  See the table above and
-   [`TODO_03_txrx_overlap.md`](TODO_03_txrx_overlap.md) §4.
-3. ~~Attention reduce/barriers~~ — **done, and both premises were wrong**: the
-   19 per-head barriers measure 0.4 ms (the "~6 ms" was the old chained scheme),
-   and the reduce (6.4 ms) does not overlap the partials.  The win came from
-   overlapping the *O-direction d2h* with them: those copies are host-bound and
-   the partials are XMX-bound, so 10.4 ms of d2h costs 0.4 ms and attention
-   +0.1 ms.  Layer −11.7 ms together with the cache granularity below.  See
-   [`TODO_05_attn_o_overlap.md`](TODO_05_attn_o_overlap.md).
-4. ~~VRAM~~ — **mostly done**: the f32 intermediates are bf16 now (−0.33 GiB) and
-   the cached-prefix granularity went 4 MiB → 64 KiB, which stops wasting 0.4 GiB
-   of the budget (hit 14.5 → 16.0 %, fetch 494 → 485 MB).  Chunking the QKV/out
-   activations for the last ~1 ms is not done and not worth it.
-5. ~~GEMM de-sync~~ — **done**, and the premise was wrong: the chunked
-   submit/wait costs ~0.1 ms/chunk; the 9 ms gap was the f32 intermediates and
-   their cast kernels.  The GEMM now writes bf16 (round-to-nearest instead of the
-   cast's truncation: max 1 ULP on the GEMM output) and the cast/silu kernels are
-   vectorized.  QKV 40.0 → 33.8, FFN 75.5 → 68.2 (model 66.1), out 14.8 → 13.0,
-   layer −15.2 ms.  `RT_GEMM_DST=f32` restores the old bit-exact path.  See
-   [`TODO_04_gemm_cast.md`](TODO_04_gemm_cast.md).
-6. **P2P** instead of host staging is still the only way to take the 85 ms A2A
-   off the critical path (the P2P research showed peer pushes are hidden), but
-   it is 3–5 days and high risk; the copy side is otherwise exhausted.
-7. ~~H3 block~~ — **done**: pre-norm + per-row adaLN + QK-RMSNorm + 3-axis RoPE
-   + gated residuals, +6.8 ms/layer, every kernel bit-exact against a CPU
-   reference.  The layer is now complete, so its 405.5 ms can be put next to the
-   model's C — see [`TODO_06_h3_block.md`](TODO_06_h3_block.md).
-
 ## Layout
 
 ```
@@ -602,14 +576,39 @@ rt/
   src/l0.{h,cpp}          Level Zero: devices, contexts, lists, USM, kernels
   src/gemm.{h,cpp}        cinfba scheme-B matmul on oneDNN's ZE engine
   src/attn.{h,cpp}        production attention zebin dispatch
-  src/weights.{h,cpp}     cinfba stream generation, reservoir, cache layout
+  src/gqa_attn.{h,cpp}    Qwen3-VL text GQA operator (SPEC_gqa_attention.md v1)
+  src/qwen3vl_common.{h,cpp}  Qwen3-VL checkpoint access, geometry, rope, embedding gather, cinfba escape
+  src/qwen3vl_pkg.{h,cpp}     Qwen3-VL cinfba escape package (v4 table/sidecar + embedding, mmap loader + builder)
+  src/qwen3vl_vision.{h,cpp}  native 27-layer Qwen3-VL vision tower (cinfba-escape GEMMs, native qkv + rope72, tDP)
+  src/qwen3vl_text.{h,cpp}    native 50-layer Qwen3-VL language tower (cinfba-escape GEMMs, text A)
+  src/phase_encode.{h,cpp}    P0-4 native Qwen3-VL + VAE encode phase in `rt`
+  run_encode_phase.sh         wrapper for the encode phase (append `--real ...` to hand off)
+  src/weights.{h,cpp}     cinfba weight cache layout and pinned staging
   src/card.{h,cpp}        per-card buffers, A2A layout, the layer pipeline
-  src/main.cpp            CLI, worker threads, report
+  src/main.cpp            CLI and mode dispatch
   kernels/pack.cl         f32->bf16, silu-mul (both 8-wide), unshard, pack_q/k/v,
                           attn_combine, usm_copy (the TX/RX probe's shader copy)
+  kernels/gqa_pack.cl     GQA head-major Q/K/V -> H3 planes and O unpack
+  kernels/qwen.cl         Qwen3-VL BF16 norms/GELU/SwiGLU/rope/rope72/bias/transposes/pack
+  test/gqa_attn_test.cpp  runtime GQA operator: maps P=1..8, full/partial groups, padding
+  test/qwen_ops_test.cpp  Qwen3-VL per-token kernels vs CPU references
+  test/qwen3vl_vision_test.cpp  native vision tower vs HF BF16 (image/video/Ref2VA)
+  test/qwen3vl_text_test.cpp    native language tower vs HF BF16 (T2VA/I2VA/Ref2VA)
+  test/qwen3vl_encoder_test.cpp native vision -> text end-to-end
+  test/phase_encode_compare.py  compare two encode-phase output directories
+  test/qwen3vl_cinfba_test.cpp  11 Qwen GEMM shapes inside+escape vs plain BF16
+  test/qwen_gemm_det.cpp  historical plain BF16 GEMM determinism (pre-cinfba)
+  tools/qwen3vl_pkg.cpp       builds the escape package out/qwen3vl_w.cinfba + manifest
+  tools/qwen3vl_ref.py        HF BF16 reference generator (image/video/text)
+  tools/qwen3vl_ref2va_ref.py actual Ref2VA LineartAnime BF16 reference
   test/pack_ref.py        packer.py reference for pack_test
   test/attn_ref.py        fp64 attention reference for attn_test
   test/attn_test.cpp      one head through L0: determinism, fp64 band, seg vs whole
+  test/vision_attn_ref.py D72->D128 padded vision planes + fp64 reference
+  test/vision_attn_bench.cpp  vision attention layer microbench (S=4032, 16 heads)
+  test/vision_gather_bench.cpp host-staged vision feature all-gather microbench
+  test/allreduce_bench.cpp    host-sum text all-reduce microbench
+  test/text_a2a_bench.cpp    host-staged text Ulysses/A2A microbench
   test/attn_ck_test.cpp   one segment with an explicit checkpoint in/out (the
                           stage-by-stage replay used to localise the bug)
   test/txrx_test.cpp      can d2h and h2d overlap?  queue / engine / chunk / card
@@ -617,6 +616,4 @@ rt/
   test/pin_copy_test.cpp  CPU fill rate of a pinned buffer (the ring producer)
   test/h3_ops_test.cpp    rms_ada / res_gate against a CPU reference, bit for bit
   test/ck_chain.sh        replays the 4-segment chain stage by stage
-  test/compare.py         bitwise output comparison
-  test/compare_planes.py  per-head Q/K/V (post-A2A) and O plane comparison
 ```

@@ -26,7 +26,7 @@ struct Runner {
     Module mod;
     Buf wdev;                  // the whole arena on the device
     Buf A, C, up;              // im2col chunk, GEMM output, 2x-length alias-free scratch
-    Buf b[7];                  // stage buffers [nb][C][L] (see kBufFloats)
+    Buf b[7];                  // stage buffers [nb][C][L] (see buf_floats)
     Kernel k_im2col, k_store, k_snake, k_ups, k_dn, k_add, k_scale, k_copy;
     int nb = kAudioCh;         // stereo clips are decoded as 2 independent mono signals
     // debug: called with (tag, device pointer, channels, length) after each stage
@@ -34,10 +34,9 @@ struct Runner {
     double acc_conv = 0, acc_af = 0, acc_misc = 0;   // ms, per-op-class totals
     double acc_up = 0, acc_snake = 0, acc_dn = 0;
 
-    // max [nb][C][L] over the stages is 2 x 8 x 256000; the alias-free scratch is
-    // twice that (the resampler runs at 2x the stage length)
-    static constexpr int kBufFloats = 2 * 8 * 256000;
-    static constexpr int kUpFloats = 2 * kBufFloats;
+    // Stage buffers are sized from the target's latent count (see init).
+    size_t buf_floats = 0;
+    size_t up_floats = 0;
     bool init(Ze &z, Card &c, Gemm &g, const std::string &audio_dir, const char *bins,
               std::string &err, int lat_frames = kLatFrames);
     // lat: host [2][32][lat_frames] (denormalised), out: host [2][lat_frames*800]

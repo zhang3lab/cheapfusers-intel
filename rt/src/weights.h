@@ -29,9 +29,6 @@ struct WLayout {
 // Build the cache layout for a budget and the stream sizes.
 WLayout make_wlayout(const Shapes &s, int resident, size_t cache_budget);
 
-// Fill a scheme-B stream with encodeable synthetic weights (parallel).
-void gen_stream(uint8_t *stream, int K, int N, uint32_t seed);
-
 // Host reservoir (pageable) of `resident` layers.
 struct Reservoir {
     Buf host;             // pinned when it fits, pageable (THP) otherwise
@@ -42,10 +39,6 @@ struct Reservoir {
     // Set for a mapped cinfba weight package; used to page-cache/PTE-warm the
     // file before step0 (real_weight_pkg_warm).
     std::string pkg_path;
-    void build(Ze &z, const Shapes &s, int resident, size_t cache_budget, uint32_t seed,
-            size_t pin_limit);
-    // allocate the host buffer only (the real-input path encodes it itself)
-    void alloc(Ze &z, size_t total, size_t pin_limit, const char *what);
     const uint8_t *layer(int l) const { return host.as<uint8_t>() + size_t(l) * layer_bytes; }
 };
 
@@ -62,7 +55,7 @@ struct Reservoir {
 //
 // Handshake: `request(l)` says "buffer l&1 should hold layer l"; `wait(l)`
 // blocks until it does.  A buffer is only refilled when the request differs
-// from what it already holds, so a repeated layer (e.g. --layers 1) is free.
+// from what it already holds, so a repeated layer is free.
 struct PinnedStage {
     Buf buf[2];
     size_t off[5] = {0, 0, 0, 0, 0};     // ring offset of each tensor's miss window

@@ -11,8 +11,7 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
-                                "third_party", "cheapattention-intel"))
+sys.path.insert(0, "/mnt/dache/cheapattention-intel-xe_hpg/prod")
 import packer  # noqa: E402
 
 

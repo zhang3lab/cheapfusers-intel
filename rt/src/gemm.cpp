@@ -1,6 +1,7 @@
 // gemm.cpp -- cinfba scheme-B matmul on oneDNN's Level Zero engine.
 #include "gemm.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
@@ -50,7 +51,7 @@ struct Gemm::Impl {
     double last_ms = 0;
     double last_setup_ms = 0;
     std::map<std::string, std::unique_ptr<Prim>> prims;
-    Prim &ensure_cinfba(int M, int K, int N, bool f32out, int h, float wscale);
+    Prim &ensure_cinfba(int M, int K, int N, bool f32out, int h, float wscale, bool has_bias);
     Prim &ensure_plain(int M, int K, int N, int adt, int wdt, int cdt, int wlayout,
             bool has_bias, const char *token);
 };
@@ -58,10 +59,11 @@ struct Gemm::Impl {
 // Primitive setup is the expensive part of the first GEMM of a shape (oneDNN
 // JIT + gemmstone kernel selection: ~3 s for the prelude projection alone).
 // ensure_* is shared by run/run_plain and the explicit prepare_* prewarm path.
-Gemm::Impl::Prim &Gemm::Impl::ensure_cinfba(int M, int K, int N, bool f32out, int h, float wscale) {
+Gemm::Impl::Prim &Gemm::Impl::ensure_cinfba(int M, int K, int N, bool f32out, int h, float wscale,
+        bool has_bias) {
     engine &eng = *this->eng;
-    uint64_t key = (uint64_t(f32out) << 62) | (uint64_t(h) << 56) | (uint64_t(M) << 40) |
-                   (uint64_t(K) << 20) | uint64_t(N);
+    uint64_t key = (uint64_t(has_bias) << 63) | (uint64_t(f32out) << 62) | (uint64_t(h) << 56) |
+                   (uint64_t(M) << 40) | (uint64_t(K) << 20) | uint64_t(N);
     const std::string pkey = fmt("%016llx|", (unsigned long long)key);
     auto it = prims.find(pkey);
     if (it != prims.end()) return *it->second;
@@ -77,10 +79,29 @@ Gemm::Impl::Prim &Gemm::Impl::ensure_cinfba(int M, int K, int N, bool f32out, in
     attr.set_fpmath_mode(fpmath_mode::bf16, /*apply_to_int=*/true);
     std::string tok = cinfba_token(K, N, h);
     dnnl_impl_gpu_intel_set_kernel_override(attr.get(), tok.c_str());
+    if (has_bias) {
+        // C = A*W + bias: a binary post-op on a {1,N} descriptor (broadcast over
+        // M), applied by the gemmstone epilogue before the destination rounding.
+        // The bias is in the destination dtype, exactly as run_plain().
+        const memory::desc md_bias({1, N}, f32out ? memory::data_type::f32
+                                                  : memory::data_type::bf16,
+                memory::format_tag::ab);
+        post_ops po;
+        po.append_binary(algorithm::binary_add, md_bias);
+        attr.set_post_ops(po);
+    }
     auto p = std::unique_ptr<Prim>(new Prim);
     p->pd.reset(new matmul::primitive_desc(eng, md_src, md_wei, md_dst, attr));
     p->prim.reset(new matmul(*p->pd));
+    if (std::getenv("RT_GEMM_PRINT_IMPL"))
+        std::fprintf(stderr, "GEMM cinfba M=%d K=%d N=%d h=%d bias=%d impl=%s\n", M, K, N, h,
+                     int(has_bias), p->pd->impl_info_str());
     p->kg = (K + 63) / 64;
+    p->has_bias = has_bias;
+    if (has_bias)
+        p->md_bias = memory::desc({1, N}, f32out ? memory::data_type::f32
+                                                 : memory::data_type::bf16,
+                memory::format_tag::ab);
     auto sc_md = memory::desc({p->kg, N}, memory::data_type::bf16, memory::format_tag::ab);
     std::vector<uint16_t> ones(size_t(p->kg) * N, f32_to_bf16(wscale));
     p->scales.reset(new memory(sc_md, eng));
@@ -142,6 +163,9 @@ Gemm::Impl::Prim &Gemm::Impl::ensure_plain(int M, int K, int N, int adt, int wdt
     auto p = std::unique_ptr<Prim>(new Prim);
     p->pd.reset(new matmul::primitive_desc(eng, md_src, md_wei, md_dst, attr));
     p->prim.reset(new matmul(*p->pd));
+    if (std::getenv("RT_GEMM_PRINT_IMPL"))
+        std::fprintf(stderr, "GEMM plain M=%d K=%d N=%d token=%s impl=%s\n", M, K, N,
+                     token ? token : "auto", p->pd->impl_info_str());
     p->kg = 0;
     p->has_bias = has_bias;
     if (p->has_bias) p->md_bias = memory::desc({1, N}, dt(cdt), memory::format_tag::ab);
@@ -163,7 +187,7 @@ void Gemm::init(Card &card, ze_driver_handle_t drv, ze_context_handle_t ctx) {
     I.dev = card.dev;
     I.imm = card.imm;
     setenv("ONEDNN_GEMM_WALK_SKIP_AUTO", "1", 0);
-    setenv("ONEDNN_CINFBA_HREP", "0x40404040", 0);  // H = 64 synthetic streams
+    setenv("ONEDNN_CINFBA_HREP", "0x40404040", 0);  // H = 64 stream ABI
     I.dst_bf16 = gemm_dst_bf16();
     logf("GEMM: dst = %s%s", I.dst_bf16 ? "bf16 (no cast kernel)" : "f32 + cast",
             I.dst_bf16 ? "" : "  [RT_GEMM_DST=f32]");
@@ -184,11 +208,11 @@ void Gemm::shutdown() {
     impl_->eng.reset();
 }
 
-void Gemm::prepare(int M, int K, int N, int dst_f32, int h) {
+void Gemm::prepare(int M, int K, int N, int dst_f32, int h, bool has_bias) {
     Impl &I = *impl_;
     if (!I.ok) die("GEMM not initialised");
     const bool f32out = dst_f32 < 0 ? !I.dst_bf16 : (dst_f32 != 0);
-    I.ensure_cinfba(M, K, N, f32out, h, wscale_);
+    I.ensure_cinfba(M, K, N, f32out, h, wscale_, has_bias);
 }
 
 void Gemm::prepare_plain(int M, int K, int N, int adt, int wdt, int cdt, int wlayout,
@@ -198,19 +222,25 @@ void Gemm::prepare_plain(int M, int K, int N, int adt, int wdt, int cdt, int wla
     I.ensure_plain(M, K, N, adt, wdt, cdt, wlayout, has_bias, token);
 }
 
-void Gemm::run(void *a_dev, void *w_dev, void *c_dev, int M, int K, int N, int dst_f32, int h) {
+void Gemm::run(void *a_dev, void *w_dev, void *c_dev, int M, int K, int N, int dst_f32, int h,
+        void *bias_dev) {
     Impl &I = *impl_;
     if (!I.ok) die("GEMM not initialised");
     engine &eng = *I.eng;
     stream &st = *I.strm;
     const bool f32out = dst_f32 < 0 ? !I.dst_bf16 : (dst_f32 != 0);
-    Impl::Prim &P = I.ensure_cinfba(M, K, N, f32out, h, wscale_);
+    Impl::Prim &P = I.ensure_cinfba(M, K, N, f32out, h, wscale_, bias_dev != nullptr);
     auto a = ze_interop::make_memory(P.pd->src_desc(), eng, a_dev);
     auto w = ze_interop::make_memory(P.pd->weights_desc(), eng, w_dev);
     auto c = ze_interop::make_memory(P.pd->dst_desc(), eng, c_dev);
+    std::unordered_map<int, memory> args = {{DNNL_ARG_SRC, a}, {DNNL_ARG_WEIGHTS, w},
+            {DNNL_ARG_DST, c}, {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, *P.scales}};
+    if (P.has_bias) {
+        auto b = ze_interop::make_memory(P.md_bias, eng, bias_dev);
+        args.insert({DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1, b});
+    }
     double t0 = now_ms();
-    P.prim->execute(st, {{DNNL_ARG_SRC, a}, {DNNL_ARG_WEIGHTS, w}, {DNNL_ARG_DST, c},
-                                {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, *P.scales}});
+    P.prim->execute(st, args);
     st.wait();
     I.last_ms = now_ms() - t0;
 }

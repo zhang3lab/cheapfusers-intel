@@ -4,10 +4,8 @@
 // audio rows / generated video rows) into x_, run the blocks over the card's
 // rows with the Ulysses A2A, then norm_out + the two output heads.  Everything
 // per row of the packed sequence (AdaLN rows, rotary grid, timestep rows) comes
-// from the real fixtures; nothing is synthetic.
-//
-// Unlike card.cpp's synthetic layer(), the residual stream stays in x_ (no
-// swap): the real path owns the whole step.
+// from the real fixtures.  The residual stream stays in x_ (no swap): the real
+// path owns the whole step.
 #include <algorithm>
 #include <sys/stat.h>
 
@@ -33,19 +31,6 @@ static bool adaln_vec_enabled() {
         m = e ? std::atoi(e) : 0;
     }
     return m != 0;
-}
-
-// A contiguous run of packed rows [lo, hi) that maps onto video rows
-// [vrow, vrow + hi - lo).
-struct MRun {
-    int lo, hi, vrow;
-};
-
-int video_runs(const RealCase &rc, MRun r[2]) {
-    int n = 0;
-    r[n++] = {rc.n_text, rc.audio_start, 0};
-    r[n++] = {rc.video_start, rc.S_real, rc.n_cond};
-    return n;
 }
 
 // host-side bf16 round-to-nearest-even (same as the reference's .to(bfloat16))
@@ -199,10 +184,16 @@ void CardRun::real_qk8_write_meta(int layer, bool with_o) {
     for (int hl = 0; hl < S.heads_c[c]; ++hl)
         std::fprintf(f, "%s%d", hl ? ", " : "", S.head_of[c][hl]);
     std::fprintf(f, "],\n");
-    std::fprintf(f, "  \"token_ranges\": {\"text\": [0, %d], \"cond\": [%d, %d], "
-                    "\"audio\": [%d, %d], \"video\": [%d, %d]},\n",
-            rd->n_text, rd->n_text, rd->n_text + rd->n_cond, rd->audio_start,
-            rd->audio_start + rd->n_audio, rd->video_start, rd->S_real);
+    std::fprintf(f, "  \"token_ranges\": {\"text\": [0, %d]},\n", rd->n_text);
+    std::fprintf(f, "  \"video_runs\": [");
+    for (size_t i = 0; i < sh->rc->video_runs.size(); ++i)
+        std::fprintf(f, "%s[%d, %d, %d]", i ? ", " : "", sh->rc->video_runs[i].lo,
+                     sh->rc->video_runs[i].hi, sh->rc->video_runs[i].row);
+    std::fprintf(f, "],\n  \"audio_runs\": [");
+    for (size_t i = 0; i < sh->rc->audio_runs.size(); ++i)
+        std::fprintf(f, "%s[%d, %d, %d]", i ? ", " : "", sh->rc->audio_runs[i].lo,
+                     sh->rc->audio_runs[i].hi, sh->rc->audio_runs[i].row);
+    std::fprintf(f, "],\n");
     std::fprintf(f, "  \"q_plane_bytes\": %zu,\n", S.q_plane);
     std::fprintf(f, "  \"kv_plane_bytes\": %zu,\n", S.kv_plane);
     std::fprintf(f, "  \"stage\": \"post_h2d_qkv_pre_attention\",\n");
@@ -251,9 +242,8 @@ void CardRun::real_init(const RealWeights &w, const RealCase &rc, int nblocks) {
     const Shapes &S = s();
     rdims_ = w.dims;
     real_ = true;
-    h3_ = true;
     rd = new RealDev();
-    rd->TR = 9;
+    rd->TR = kAdalnMaxSlots;
     rd->TT = 8;
     rd->blocks = nblocks;
     rd->S_real = rc.S_real;
@@ -303,7 +293,7 @@ void CardRun::real_init(const RealWeights &w, const RealCase &rc, int nblocks) {
     rd->a_aud.dev_alloc(z, card->dev, size_t(rc.n_audio) * 32 * 4, "a_aud");
     rd->hadaln.host_alloc(z, size_t(rd->TT) * S.adaln_n * 4, "h_adaln");
     rd->sample_h.host_alloc(z, size_t(S.max_tpc / 64 + 1) * S.d * 2, "sample_h");
-    rd->htab.host_alloc(z, size_t(6 * 9) * S.d * 4, "h_tab");
+    rd->htab.host_alloc(z, size_t(6 * kAdalnMaxSlots) * S.d * 4, "h_tab");
     if (c == 0) {
         rd->text_emb.dev_alloc(z, card->dev, size_t(rc.n_text) * S.d * 2, "text_emb");
         rd->cemb_w.dev_alloc(z, card->dev, size_t(S.d) * rdims_.text_dim * 2, "cemb_w");
@@ -313,6 +303,31 @@ void CardRun::real_init(const RealWeights &w, const RealCase &rc, int nblocks) {
         rd->ref_idx.dev_alloc(z, card->dev, size_t(tpc) * 2, "ref_idx");
         rd->ref_qkw.dev_alloc(z, card->dev, size_t(2) * S.dh * 4, "ref_qkw");
     }
+    // Optional community LoRA: per-card factor upload + side-branch scratch.
+    lora_slot_ = -1;
+    lora_refiner_ = false;
+    lora_chunk_ = std::max(1, std::min(cfg().chunk, 512));
+    if (sh->lora && sh->lora->strength != 0.0f) {
+        const H3LoraAdapter &la = *sh->lora;
+        const H3LoraRuntimeDims ld = h3_lora_runtime_dims(la);
+        if (ld.max_slot_bytes) {
+            lora_factors_.dev_alloc(z, card->dev, ld.max_slot_bytes, "lora_factors");
+            lora_pin_.host_alloc(z, ld.max_slot_bytes, "lora_pin");
+        }
+        if (ld.max_out_rows)
+            lora_delta_.dev_alloc(z, card->dev,
+                    size_t(lora_chunk_) * size_t(ld.max_out_rows) * 4, "lora_delta");
+        if (ld.max_rank)
+            lora_hidden_.dev_alloc(z, card->dev,
+                    size_t(lora_chunk_) * size_t(ld.max_rank) * 4, "lora_hidden");
+        if (la.compute == H3LoraCompute::F32 && ld.max_in)
+            lora_x_f32_.dev_alloc(z, card->dev,
+                    size_t(lora_chunk_) * size_t(ld.max_in) * 4, "lora_x_f32");
+        logf("card %d: LoRA chunk=%d slot=%.1f MiB scratch=%.1f MiB", c, lora_chunk_,
+                ld.max_slot_bytes / 1048576.0,
+                (lora_delta_.bytes + lora_hidden_.bytes + lora_x_f32_.bytes) / 1048576.0);
+    }
+
     rd->v_host.assign(size_t(rc.n_video) * 96, 0.0f);
     rd->a_host.assign(size_t(rc.n_audio) * 32, 0.0f);
 
@@ -326,12 +341,20 @@ void CardRun::real_init(const RealWeights &w, const RealCase &rc, int nblocks) {
     up(rd->aproj_in_b, w.aproj_in_b.data(), w.aproj_in_b.size() * 4);
     up(rd->proj_out_w, w.proj_out_w.data(), w.proj_out_w.size() * 4);
     up(rd->aproj_out_w, w.aproj_out_w.data(), w.aproj_out_w.size() * 4);
+    // Staging vectors for the asynchronous H2D copies must outlive submit_wait:
+    // copy_h2d is a DMA from host memory, so destroying these at the end of the
+    // `if` block would let the device read recycled heap memory.  Keeping them
+    // at function scope is what also fixed the intermittent idrope/ref_idx
+    // corruption seen as nondeterministic 15 s step-0 velocities.
+    std::vector<float> idc, ids;
+    std::vector<int16_t> zeros;
     if (c == 0) {
         up(rd->cemb_w, w.cemb_w.data(), w.cemb_w.size() * 2);
-        std::vector<float> idc(size_t(2048) * 96, 1.0f), ids(size_t(2048) * 96, 0.0f);
+        idc.assign(size_t(2048) * 96, 1.0f);
+        ids.assign(size_t(2048) * 96, 0.0f);
         up(rd->idrope_c, idc.data(), idc.size() * 4);
         up(rd->idrope_s, ids.data(), ids.size() * 4);
-        std::vector<int16_t> zeros(S.max_tpc, 0);
+        zeros.assign(S.max_tpc, 0);
         up(rd->ref_idx, zeros.data(), zeros.size() * 2);
     }
     submit_wait(*card);
@@ -537,7 +560,7 @@ void CardRun::real_adaln(int l) {
         return;
     }
     const size_t bytes = size_t(6) * rd->TR * S.d * 4;
-    copy_h2d(*card, rd->ada_tab.p, sh->real_tab + size_t(l) * 6 * 9 * S.d, bytes);
+    copy_h2d(*card, rd->ada_tab.p, sh->real_tab + size_t(l) * 6 * kAdalnMaxSlots * S.d, bytes);
     submit_wait(*card);
     cnt.ada_ms += now_ms() - t0;
     if (l == 0 && getenv("RT_DUMP_REAL") && c == 0) {
@@ -625,6 +648,8 @@ void CardRun::real_zero_pad() {
 void CardRun::real_layer(int layer) {
     const Shapes &S = s();
     const double t_layer = now_ms();
+    lora_slot_ = layer;
+    lora_refiner_ = false;
     real_adaln(layer);
     real_norm_ada(o_tok_, x_, 0);
     if (layer == 0) real_dump_rows("n1_rows", o_tok_.p, real_dump_row() - S.t0[c], 64, S.d);
@@ -699,6 +724,7 @@ void CardRun::real_sample_stats(double *st) {
 void CardRun::real_run(int nblocks, double *stats) {
     for (int l = 0; l < nblocks; ++l) {
         fetch_weights(l);
+        lora_fetch_slot(l);
         real_layer(l);
         if (stats) {
             real_sample_stats(stats + size_t(l) * 4);
@@ -731,11 +757,9 @@ void CardRun::warm_step_gemms() {
     }
     // out_proj is one GEMM over the whole card's rows.
     gemm_.prepare(tpc, S.di, S.d, -1, w.hrep[1]);
-    MRun runs[2];
-    const int nr = video_runs(rc, runs);
-    for (int i = 0; i < nr; ++i) {
-        const int lo = std::max(runs[i].lo, t0);
-        const int hi = std::min(runs[i].hi, t0 + tpc);
+    for (const auto &run : rc.video_runs) {
+        const int lo = std::max(run.lo, t0);
+        const int hi = std::min(run.hi, t0 + tpc);
         if (lo >= hi) continue;
         for (int row = 0; row < hi - lo; row += chunk) {
             const int m = std::min(chunk, hi - lo - row);
@@ -745,12 +769,37 @@ void CardRun::warm_step_gemms() {
             gemm_.prepare_plain(m, S.d, 96, 0, 0, 0);
         }
     }
-    const int lo = std::max(rc.audio_start, t0);
-    const int hi = std::min(rc.video_start, t0 + tpc);
-    if (lo < hi) {
+    for (const auto &run : rc.audio_runs) {
+        const int lo = std::max(run.lo, t0);
+        const int hi = std::min(run.hi, t0 + tpc);
+        if (lo >= hi) continue;
         gemm_.prepare_plain(hi - lo, 32, S.d, 0, 0, 0);
         if (getenv("RT_AUDIO_HEAD_GPU"))
             gemm_.prepare_plain(hi - lo, S.d, 32, 0, 0, 0);
+    }
+    if (sh->lora && sh->lora->strength != 0.0f) {
+        // LoRA side branches use the same base chunks plus the out_proj/full
+        // and refiner rows; subchunk M values are shared by all targets.
+        std::vector<int> lm;
+        auto add_lm = [&](int m) {
+            for (int r = 0; r < m; r += lora_chunk_) {
+                const int s = std::min(lora_chunk_, m - r);
+                if (s > 0 && std::find(lm.begin(), lm.end(), s) == lm.end()) lm.push_back(s);
+            }
+        };
+        for (int m : ms) add_lm(m);
+        add_lm(tpc);
+        add_lm(rc.n_text);
+        const bool f32 = sh->lora->compute == H3LoraCompute::F32;
+        const int adt = f32 ? 0 : 1;
+        const int cdt = f32 ? 0 : 1;
+        for (const auto &mod : sh->lora->modules) {
+            if (mod.slot < 0) continue;
+            for (int m : lm) {
+                gemm_.prepare_plain(m, mod.in, mod.rank, adt, adt, cdt, 1);
+                gemm_.prepare_plain(m, mod.rank, mod.out_rows, adt, adt, 0, 1);
+            }
+        }
     }
 }
 
@@ -767,13 +816,11 @@ void CardRun::real_pack_inputs(const RealCase &rc) {
         const int n = std::min(rc.n_text - t0, tpc);
         copy_d2d(*card, x_.p, rd->text_emb.p, size_t(n) * S.d * 2);
     }
-    MRun runs[2];
-    const int nr = video_runs(rc, runs);
-    for (int i = 0; i < nr; ++i) {
-        const int lo = std::max(runs[i].lo, t0);
-        const int hi = std::min(runs[i].hi, t0 + tpc);
+    for (const auto &run : rc.video_runs) {
+        const int lo = std::max(run.lo, t0);
+        const int hi = std::min(run.hi, t0 + tpc);
         if (lo >= hi) continue;
-        const int vbase = runs[i].vrow + (lo - runs[i].lo);
+        const int vbase = run.row + (lo - run.lo);
         for (int row = 0; row < hi - lo; row += chunk) {
             const int m = std::min(chunk, hi - lo - row);
             gemm_.run_plain(rd->x_vid.as<uint8_t>() + size_t(vbase + row) * 96 * 4, rd->proj_in_w.p,
@@ -789,23 +836,23 @@ void CardRun::real_pack_inputs(const RealCase &rc) {
             submit_wait(*card);
         }
     }
-    {
-        const int lo = std::max(rc.audio_start, t0);
-        const int hi = std::min(rc.video_start, t0 + tpc);
-        if (lo < hi) {
-            const int m = hi - lo;
-            gemm_.run_plain(rd->a_aud.as<uint8_t>() + size_t(lo - rc.audio_start) * 32 * 4,
-                    rd->aproj_in_w.p, rd->proj_c.p, m, 32, S.d, 0, 0, 0);
-            const size_t n = size_t(m) * S.d;
-            kbias_.group_size(256);
-            kbias_.arg_ptr(0, rd->proj_c.p);
-            kbias_.arg_ptr(1, rd->aproj_in_b.p);
-            kbias_.arg_ptr(2, (void *)(x_.as<uint8_t>() + size_t(lo - t0) * S.d * 2));
-            kbias_.arg_u32(3, (uint32_t)n);
-            kbias_.arg_i32(4, S.d);
-            launch(*card, kbias_, (uint32_t)((n / 8 + 255) / 256));
-            submit_wait(*card);
-        }
+    for (const auto &run : rc.audio_runs) {
+        const int lo = std::max(run.lo, t0);
+        const int hi = std::min(run.hi, t0 + tpc);
+        if (lo >= hi) continue;
+        const int abase = run.row + (lo - run.lo);
+        const int m = hi - lo;
+        gemm_.run_plain(rd->a_aud.as<uint8_t>() + size_t(abase) * 32 * 4,
+                rd->aproj_in_w.p, rd->proj_c.p, m, 32, S.d, 0, 0, 0);
+        const size_t n = size_t(m) * S.d;
+        kbias_.group_size(256);
+        kbias_.arg_ptr(0, rd->proj_c.p);
+        kbias_.arg_ptr(1, rd->aproj_in_b.p);
+        kbias_.arg_ptr(2, (void *)(x_.as<uint8_t>() + size_t(lo - t0) * S.d * 2));
+        kbias_.arg_u32(3, (uint32_t)n);
+        kbias_.arg_i32(4, S.d);
+        launch(*card, kbias_, (uint32_t)((n / 8 + 255) / 256));
+        submit_wait(*card);
     }
     {
         const int first = rd->S_real - t0;
@@ -878,13 +925,11 @@ void CardRun::real_heads() {
         submit_wait(*card);
     };
 
-    MRun runs[2];
-    const int nr = video_runs(rc, runs);
-    for (int i = 0; i < nr; ++i) {
-        const int lo = std::max(runs[i].lo, t0);
-        const int hi = std::min(runs[i].hi, t0 + tpc);
+    for (const auto &run : rc.video_runs) {
+        const int lo = std::max(run.lo, t0);
+        const int hi = std::min(run.hi, t0 + tpc);
         if (lo >= hi) continue;
-        const int vbase = runs[i].vrow + (lo - runs[i].lo);
+        const int vbase = run.row + (lo - run.lo);
         for (int row = 0; row < hi - lo; row += chunk) {
             const int m = std::min(chunk, hi - lo - row);
             norm_out(lo + row, m);
@@ -929,13 +974,15 @@ void CardRun::real_heads() {
     // (REAL_INPUT.md, "Interlude: the last head chunk"), not the matmul, and both
     // arms are bit-reproducible and bitwise equal to P=3 now.
     if (getenv("RT_AUDIO_HEAD_GPU")) {
-        const int lo = std::max(sh->rc->audio_start, t0);
-        const int hi = std::min(sh->rc->video_start, t0 + tpc);
-        if (lo < hi) {
+        for (const auto &run : sh->rc->audio_runs) {
+            const int lo = std::max(run.lo, t0);
+            const int hi = std::min(run.hi, t0 + tpc);
+            if (lo >= hi) continue;
             const int m = hi - lo;
+            const int abase = run.row + (lo - run.lo);
             norm_out(lo, m);
             gemm_.run_plain(rd->proj_c.p, rd->aproj_out_w.p, rd->head_c.p, m, d, 32, 0, 0, 0);
-            copy_d2h(*card, rd->a_host.data() + size_t(lo - sh->rc->audio_start) * 32, rd->head_c.p,
+            copy_d2h(*card, rd->a_host.data() + size_t(abase) * 32, rd->head_c.p,
                     size_t(m) * 32 * 4);
             submit_wait(*card);
         }
@@ -947,10 +994,12 @@ void CardRun::real_heads() {
     // the norm barrier above, is bitwise identical to P=3 as well.
     {
         const RealCase &rc2 = *sh->rc;
-        const int lo = std::max(rc2.audio_start, t0);
-        const int hi = std::min(rc2.video_start, t0 + tpc);
-        if (lo < hi) {
+        for (const auto &run : rc2.audio_runs) {
+            const int lo = std::max(run.lo, t0);
+            const int hi = std::min(run.hi, t0 + tpc);
+            if (lo >= hi) continue;
             const int m = hi - lo;
+            const int abase = run.row + (lo - run.lo);
             Buf hb;
             hb.host_alloc(*sh->z, size_t(m) * d * 2, "audio_x");
             copy_d2h(*card, hb.p, (const uint8_t *)x_.p + size_t(lo - t0) * d * 2,
@@ -981,7 +1030,7 @@ void CardRun::real_heads() {
                 for (int n = 0; n < 32; ++n) {
                     double acc = 0;
                     for (int j = 0; j < d; ++j) acc += double(nrm[size_t(j)]) * double(W[size_t(j) * 32 + n]);
-                    rd->a_host[size_t(lo - rc2.audio_start + r) * 32 + n] = float(acc);
+                    rd->a_host[size_t(abase + r) * 32 + n] = float(acc);
                 }
             }
             if (getenv("RT_TRACE")) logf("[c%d] audio head (host) %.1f ms", c, now_ms() - t0ms);
@@ -1081,6 +1130,9 @@ void CardRun::real_refiner_attn(int blocks, int tiles, int pad_keys) {
 void CardRun::real_refiner_block(const RealWeights &w, int which) {
     const Shapes &S = s();
     const int d = S.d;
+    lora_slot_ = rdims_.layers + which;
+    lora_refiner_ = true;
+    lora_fetch_slot(lora_slot_);
     int nrows = sh->rc->n_text;
     if (getenv("RT_TEXT_ROWS")) nrows = std::min(nrows, std::atoi(getenv("RT_TEXT_ROWS")));
     const int blocks = 2048 / 64, tiles = 2048 / 32;
@@ -1142,6 +1194,7 @@ void CardRun::real_refiner_block(const RealWeights &w, int which) {
     dbgbf("ref_n1", o_tok_.p, 4096);
     gemm_.run(o_tok_.p, w_active().as<uint8_t>() + sh->wlayout->off_qkv, qkv_.p, nrows, d, S.qkv_n,
             0, w.hrep[0]);
+    lora_apply(H3LoraTargetKind::RefinerQKV, o_tok_.p, nrows, qkv_.p, S.qkv_n, true);
     real_dump_rows(fmt("text_b%d_n1", which).c_str(), o_tok_.p, 0, nrows, d);
     real_qk_rope(which, &rd->idrope_c, &rd->idrope_s, rd->ref_qkw.as<float>(), 0);
     real_dump_rows(fmt("text_b%d_qkv", which).c_str(), qkv_.p, 0, nrows, S.qkv_n);
@@ -1157,6 +1210,7 @@ void CardRun::real_refiner_block(const RealWeights &w, int which) {
     real_dump_rows(fmt("text_b%d_attn", which).c_str(), o_tok_.p, 0, nrows, S.di);
     gemm_.run(o_tok_.p, w_active().as<uint8_t>() + sh->wlayout->off_out, y_.p, nrows, S.di, d, 0,
             w.hrep[1]);
+    lora_apply(H3LoraTargetKind::RefinerAttnOut, o_tok_.p, nrows, y_.p, S.d, true);
     real_dump_rows(fmt("text_b%d_out", which).c_str(), y_.p, 0, nrows, d);
     real_res_gate(x_, y_, 0);
     real_dump_rows(fmt("text_b%d_res1", which).c_str(), x_.p, 0, nrows, d);
@@ -1170,7 +1224,7 @@ void CardRun::real_refiner_block(const RealWeights &w, int which) {
 // ---------------------------------------------------------------------------
 // the AdaLN projection, once for the whole schedule
 // ---------------------------------------------------------------------------
-// `real_build_tables()` used to run this on the CPU once per step: T <= 3
+// `real_build_tables()` used to run this on the CPU once per step: T <= kAdalnMaxT
 // timesteps x 50 layers x 96768 x 2688 MACs = 78 GFLOP and 26 GiB of checkpoint
 // reads per step (2.2 s).  The weights are static and a 49-step schedule only has
 // 98 distinct timesteps, so one batched GEMM per layer does the whole schedule:

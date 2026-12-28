@@ -179,9 +179,9 @@ and audio decode (`decode_video` builds the VAE weights once and shares them
 across the cards).  Artifacts go under `<real-out>/decode_<step>/`:
 
 ```
-pixels_rt.npy       uint8 [192,768,1344,3]   video
-pixels_rt_fp32.npy  f32   [4,768,1344,3]     4 reference sample frames
-audio_rt.npy        f32   [2,1,256000]        8 s @ 32 kHz
+pixels_rt.npy       uint8 [nFrames,H,W,3]    video (the fixture below: 192x768x1344)
+pixels_rt_fp32.npy  f32   [4,H,W,3]          4 reference sample frames
+audio_rt.npy        f32   [2,1,lat_frames*800]  stereo @ 32 kHz
 ```
 
 The whole ladder plus decode, one process:
@@ -374,16 +374,15 @@ Padding must not enter the softmax. The padded rows get **K = 0 and V = 0**:
   argument — are refused in the real path (TODO_07 §9).
 
 `den` is the raw denominator the split partials export (TODO_02), which is what
-makes the correction a single term. `--dump-planes`-style checks are unchanged
-because the planes are global rows: card 2 owns the padded tail.
+makes the correction a single term. The planes are global rows: card 2 owns the
+padded tail.
 
 ### 2. Real weights: the checkpoint in host DRAM, 12-bit, per-tensor exponent base
 
 The 50 blocks are streamed from host DRAM as cinfba scheme-B streams (1.5 B/value,
 578 MB per block: `to_q|to_k|to_v`, `to_out`, `ff.up|gate`, `ff.down`) —
 **28.9 GiB**, so all 50 layers stay resident. Per card, each layer is fetched from
-the pinned staging ring while the previous layer computes, exactly like the
-synthetic harness.
+the pinned staging ring while the previous layer computes.
 
 The 12-bit code stores `sign + E>>1-window(3b) + E&1 + mantissa(7b)`, i.e. it is
 lossless for bf16 values whose `E>>1` stays inside an 8-wide window. Real weights
@@ -405,7 +404,8 @@ span `E>>1 ∈ [45, 65]` (a factor of 2^20), so a single `H` cannot hold them:
 ### 3. AdaLN, the heads and the scheduler are host code
 
 The AdaLN projection is a *matrix-vector* product: one output row per
-(timestep, modality) pair, ≤ 3 timesteps per step. `real_build_tables` computes
+(timestep, modality) pair, ≤ 4 timesteps per step (target video, target audio,
+visual condition, audio condition). `real_build_tables` computes
 all 50 blocks' six modulation tables on the CPU once per step (~12 s, fp32
 accumulate over the checkpoint mmap) and the card uploads one 1.16 MB table
 before each block. That is both faster than streaming the 390 MB projection
@@ -416,7 +416,7 @@ kernel does not write.
 schedule's tables with one GPU GEMM per layer and stores them as **bf16
 pre-fold**: T2VA's 97 distinct timesteps take 0.87 GiB (was 1.75 GiB f32; I2VA
 98 slots 0.88 GiB, was 1.77 GiB).  `real_adaln_assemble` converts/picks the
-step's rows and folds the p=1/4 norm weights into the f32 `[layers][6][9][d]`
+step's rows and folds the p=1/4 norm weights into the f32 `[layers][6][12][d]`
 table the card uploads; this is bitwise identical to the old f32 cache (49/49
 steps, all four output tensors).  The optional `RT_ADALN_CINFBA=1` path encodes
 the same bf16 cache as cinfba-12 linear records (about 0.66 GiB) and decodes only
@@ -558,6 +558,21 @@ An asynchronous-DMA lifetime bug: it only appears when a host vector is used as 
 `copy_h2d` source and freed before `submit_wait`, and it made the token refiner's
 row-index table read recycled heap memory (about 5 % of the text rows then used a
 zero AdaLN row and came out zero).
+
+**Recurrence fixed 2026-12-28 (15 s target determinism):** `CardRun::real_init`
+still destroyed the host staging vectors `idc`/`ids`/`zeros` at the end of the
+`if (c == 0)` block before the enclosing `submit_wait`, so the H2D of
+`idrope_c`/`idrope_s`/`ref_idx` could read recycled heap.  The text refiner's
+`qk_norm_rope_rn` then produced nondeterministic row-0 text QKV (sometimes
+garbage/NaN), which propagated through refiner attention and the main attention
+to all target/audio rows.  Keeping the staging vectors alive until
+`submit_wait` (function scope) fixed it: two independent 1-step 15 s runs now
+have bit-identical `v_0`, `x_out_0`, `a_v_0` and `a_x_out_0` (2026-12-28).
+The fixed binary still reproduces the saved T2VA 5 s legacy/canonical-media and
+I2VA canonical-media step-0 arrays bit-identically, so those earlier outputs were
+not affected by this instance.  The same 1-step with `RT_QKV_HIST=1` (which
+used to make the failure deterministic) is now finite and bit-identical to the
+plain run.  This is the same class as the earlier ref_idx incident above.
 
 And the one in the interlude above: two dependent kernel dispatches in one command
 list, which this driver does not order for a one-wave grid. It cost a 112-row P=1

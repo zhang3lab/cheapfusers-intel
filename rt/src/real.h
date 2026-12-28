@@ -17,10 +17,17 @@
 #include <string>
 #include <vector>
 
+#include "h3_layout.h"
 #include "l0.h"
 #include "real_io.h"
 #include "rt.h"
 #include "weights.h"
+
+// AdaLN tables hold a per-pass slot per (distinct timestep, modality tag), so
+// 4 distinct timesteps (target video, target audio, visual condition, audio
+// condition) need 12 slots.  The old 3-timestep assumption capped this at 9.
+constexpr int kAdalnMaxT = 4;
+constexpr int kAdalnMaxSlots = kAdalnMaxT * 3;
 
 // Model constants of the MiniMax-H3 transformer (fl2va partition), checked
 // against the checkpoint's config.json when the weights are loaded.
@@ -54,6 +61,15 @@ struct RealWeights {
     StIndex idx;
     std::vector<std::unique_ptr<SafeTensors>> shards;
 
+    // Task partition the checkpoint belongs to ("fl2va" or "ref2va").  The two
+    // H3 checkpoints have identical configs/keys/shapes, so this cannot be
+    // inferred from the weight metadata signature; it is resolved from the model
+    // directory/pipeline metadata (or --model-variant) and mixed into the v2
+    // signature and every v2 package identity.
+    std::string variant;
+    std::string variant_source;
+    std::string model_dir;
+
     // small per-layer tensors kept on the host (f32):
     std::vector<float> normw;      // [layers][2][d]  norm1/norm2 weight
     std::vector<float> qkw;        // [layers][2][dh] norm_q/norm_k weight
@@ -80,7 +96,10 @@ struct RealWeights {
     int hrep_min[5] = {0, 0, 0, 0, 0}, hrep_max[5] = {0, 0, 0, 0, 0};
     uint64_t hrep_clamped[5] = {0, 0, 0, 0, 0};
 
-    bool load(const std::string &model_dir, std::string &err);
+    // `variant_request` is "auto" (infer from the model directory's metadata)
+    // or an explicit "fl2va"/"ref2va".  An explicit variant is checked against
+    // any authoritative metadata that is present.
+    bool load(const std::string &model_dir, const std::string &variant_request, std::string &err);
     // Drop the checkpoint's page cache once the last reader is done with it
     // (posix_fadvise(DONTNEED) on every shard): the 66 GB checkpoint and the
     // 26.9 GiB reservoir do not both fit in RAM, and holding the checkpoint hot is
@@ -98,13 +117,52 @@ struct RealWeights {
     // Scan every block's five GEMM tensors for their exponent range (parallel).
     // `cache` non-empty: read/write the result there so a rerun skips the scan.
     void scan_hrep(int nthreads, const std::string &cache, bool skip_adaln = false);
-    // Cheap metadata fingerprint (shard names/sizes + tensor names/shapes/dtypes)
-    // used to tie a precomputed package to the checkpoint it was built from.
+    // Cheap metadata fingerprint (shard names/sizes + tensor names/shapes/dtypes
+    // + variant) used to tie a precomputed package to the checkpoint it was built
+    // from.  Package format v2 only.
     uint64_t model_signature() const;
     const StTensor *get(const std::string &name) const;
     std::vector<std::string> block_names(int l) const;      // the 12 tensors of block l
     std::vector<std::string> refiner_names(int l) const;    // the refiner block's tensors
 };
+
+// ---------------------------------------------------------------------------
+// Package generation identity (package format v2, TODO_19)
+// ---------------------------------------------------------------------------
+// A package is a derived artifact.  `variant` + `composition` + `model_sig` +
+// `transform_digest` identify the weight state it was encoded from; the two
+// tags are canonical SHA-256 recipe hashes:
+//
+//   model_tag      = H("h3pkg/model.v1", schema, variant, composition,
+//                      model_sig, transform_digest)
+//   generation_tag = H("h3pkg/generation.v1", schema, kind, generator_version,
+//                      model_tag, package format/layout/schedule ...)
+//
+// Weight and AdaLN packages from the same weight state share `model_tag`; the
+// runtime checks that when both are supplied.  `generation_tag` also pins the
+// package kind, format and (for AdaLN) the timestep schedule.  The full recipe
+// and provenance live in the sidecar `<pkg>.manifest.json`.
+enum class PkgComposition : uint32_t {
+    Base = 0,          // one checkpoint, no transform
+    LoraMerged = 1,    // one or more LoRA adapters merged before encoding
+    WeightMixed = 2,   // multiple checkpoints / weight sets mixed
+    Other = 3,
+};
+
+struct PkgIdentity {
+    uint32_t schema = 1;
+    uint32_t variant_id = 0;
+    uint32_t composition_id = 0;
+    uint32_t generator_version = 1;
+    char variant_name[16] = {};
+    char composition_name[16] = {};
+    uint64_t model_sig = 0;
+    uint8_t transform_digest[16] = {};
+    uint8_t model_tag[16] = {};
+    uint8_t generation_tag[16] = {};
+    uint8_t payload_sha256[32] = {};   // zero = not recorded
+};
+static_assert(sizeof(PkgIdentity) == 136, "PkgIdentity must stay 136 bytes");
 
 // Encode one transformer block's four GEMM tensors (+ the AdaLN projection) into
 // the runtime's 12-bit scheme-B streams.  H is the checker's exponent base (56),
@@ -127,10 +185,18 @@ void real_encode_refiner(uint8_t *dst, const Shapes &s, const WLayout &L, int la
 struct RealCase {
     RealDims dims;
     int S = 0;                 // padded packed length (multiple of 128, pow2 tiles)
-    int S_real = 0;            // 61,039 rows of the real layout
+    int S_real = 0;            // real packed rows
     int n_text = 0, n_cond = 0, n_audio = 0, n_video = 0;
-    int audio_start = 0, video_start = 0;
-    int rows_per_frame = 0;
+    int n_audio_cond = 0;      // leading audio rows that are reference soundtracks
+    int audio_start = 0, video_start = 0;   // legacy fixture layout only
+    int rows_per_frame = 0;    // target packed rows per latent frame
+    // P1 input pack (explicit ref2va layout: multi-reference + reference audio)
+    bool input_pack = false;
+    int target_latent_t = 0, target_latent_h = 0, target_latent_w = 0;
+    int target_audio_t = 0;
+    int target_video_start = 0, target_audio_start = 0;   // full packed rows
+    float cond_video_aug = 0.999f, cond_audio_aug = 1.0f;   // condition timesteps
+    std::vector<h3::LayoutRun> video_runs, audio_runs;
 
     std::vector<int64_t> tags;            // [S_real]
     std::vector<int32_t> video_of, audio_of;   // [S] row -> modality row, -1
@@ -140,7 +206,7 @@ struct RealCase {
 
     // per step
     int k = 0;
-    float t_video = 0, t_audio = 0, t_cond = 0;
+    float t_video = 0, t_audio = 0, t_cond = 0, t_audio_cond = 0;
     int T = 0;
     float unique_ts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     std::vector<int32_t> ts_idx;          // [S_real]
@@ -179,19 +245,20 @@ void real_normout_tables(const RealDims &d, int T, int stride, const float *lin_
         const float *bias, const float *normw, float *tab /* [2][stride][d] */);
 
 // Everything the block stack needs for one step, computed on the host:
-//   tab[layer][6][9][d]      the per-row modulation tables of all layers
+//   tab[layer][6][12][d]     the per-row modulation tables of all layers
 //   ntab[2][9][d]            the norm_out modulation (row = timestep index)
 //   sbf[T][temb_dim]         silu(temb) as bf16 (kept for checks)
 // This replaces two GEMMs whose M is the number of distinct timesteps (1..3): a
 // small-M GEMM is a bad fit for the kernel and the projection is memory bound
 // anyway, so it runs on the CPU (fp32 accumulate, the reference's precision).
 struct RealTables {
-    std::vector<float> tab;    // [layers][6][9][d]
+    std::vector<float> tab;    // [layers][6][12][d]
     std::vector<float> ntab;   // [2][9][d]
     std::vector<uint16_t> sbf; // [T][temb_dim]
 };
 void real_build_tables(const RealDims &d, int layers, int T, const float *temb, const RealWeights &w,
-        RealTables &out, int nthreads);
+        RealTables &out, int nthreads, const float *block_delta = nullptr,
+        const float *lin_delta = nullptr);
 
 // ---------------------------------------------------------------------------
 // precomputed AdaLN tables (PERF_adaln_and_fetch.md, item 1)
@@ -205,7 +272,7 @@ void real_build_tables(const RealDims &d, int layers, int T, const float *temb, 
 //
 // = the p-th modulation vector of modality m for layer l at timestep ts[s]
 // (18*d = 96768 = the projection's N, laid out as the checkpoint does: [m][p][j]).
-// A step then only assembles its 2..3 timesteps into the [layers][6][9][d] table
+// A step then only assembles its 2..4 timesteps into the [layers][6][12][d] table
 // the card uploads.  Replaces 2.2 s/step of host GEMM and 26 GiB/step of
 // checkpoint reads with one ~10 s pass for the whole schedule.
 struct RealAdaLN {
@@ -223,7 +290,12 @@ struct RealAdaLN {
     std::vector<uint8_t> hrow;
     bool cinfba = false;
     int slots = 0, layers = 0, d = 0;
-    int find(float t) const;   // slot index, or -1 when this window does not hold t
+    // slot index, or -1 when this window does not hold t
+    int find(float t) const {
+        const auto it = std::lower_bound(ts.begin(), ts.end(), t);
+        if (it == ts.end() || *it != t) return -1;
+        return int(it - ts.begin());
+    }
     size_t bytes() const {
         return cinfba ? rec.size() * sizeof(uint32_t) + side.size() * sizeof(uint32_t) + hrow.size()
                       : tab.size() * sizeof(uint16_t);
@@ -237,22 +309,29 @@ struct RealAdaLN {
     }
 };
 
-// TODO_14: optional precomputed cinfba packages.  A weight package is the
-// encoded scheme-B reservoir (mapped read-only); an AdaLN package is the
-// cinfba-12 modulation cache.  Both are tied to the checkpoint via
-// RealWeights::model_signature(); the AdaLN package also stores its timestep
-// schedule.  The loaders validate geometry/signature/schedule and die on a
-// mismatch; empty paths mean "compute on the fly".
+// TODO_14/TODO_19: optional precomputed cinfba packages.  A weight package is
+// the encoded scheme-B reservoir (mapped read-only); an AdaLN package is the
+// cinfba-12 modulation cache.  Both are tied to the checkpoint via variant +
+// model signature and carry a generation tag; the AdaLN package also stores its
+// timestep schedule.  The loaders validate geometry/signature/schedule/identity
+// and die on a mismatch.  v2 is the only package format; v1 packages must be
+// regenerated.  Empty paths mean "compute on the fly".
+//
+// `id_out` returns the package identity so callers can verify that a
+// weight/AdaLN package pair came from the same weight state.
 void real_weight_pkg_dump(const Reservoir &r, const RealWeights &w, const Shapes &s,
         const std::string &path, double weight_scale);
 void real_weight_pkg_load(Reservoir &r, RealWeights &w, const Shapes &s, const std::string &path,
-        int expected_resident, double weight_scale);
+        int expected_resident, double weight_scale, PkgIdentity *id_out = nullptr);
 // Prefault a mapped weight package's file pages and this process's PTEs so step0
 // sees the same host state as steady-state steps (no-op for non-package reservoirs).
 void real_weight_pkg_warm(const Reservoir &r, int nthreads);
 void real_adaln_pkg_dump(const RealAdaLN &pre, const RealWeights &w, const std::string &path);
 void real_adaln_pkg_load(RealAdaLN &pre, const RealWeights &w, const Shapes &s,
-        const std::vector<float> &need_ts, const std::string &path, int layers_required);
+        const std::vector<float> &need_ts, const std::string &path, int layers_required,
+        PkgIdentity *id_out = nullptr);
+// Print a package header/manifest summary without loading a checkpoint.
+void real_pkg_info(const std::string &path);
 
 // The union of the distinct timesteps of steps [k0, k0+n) - exactly what
 // RealCase::begin_step() will classify rows into.
@@ -279,14 +358,14 @@ void real_adaln_compress(RealAdaLN &pre, int nthreads);
 // sidecar array stays global (pre.side), so record side indices are unchanged.
 void real_adaln_pack_gpu(const RealAdaLN &pre, int layers, int T, const float *unique_ts,
         std::vector<uint32_t> &rec, std::vector<uint8_t> &h, int nthreads);
-// Per-step assembly: [layers][6][9][d] for this step's T timesteps (rows >= 3*T
+// Per-step assembly: [layers][6][12][d] for this step's T timesteps (rows >= 3*T
 // stay zero, like real_build_tables()).  `unique_ts` is RealCase::unique_ts.
 // `normw` is RealWeights::normw ([layers][2][d]); p=1/4 are folded here.
 void real_adaln_assemble(const RealAdaLN &pre, int layers, int T, const float *unique_ts,
-        const float *normw, float *tab);
+        const float *normw, float *tab, const float *block_delta = nullptr);
 // The norm_out half of the tables, which stays per step (2*d x temb_dim only).
 void real_ntab_tables(const RealDims &d, int T, const float *temb, const RealWeights &w,
-        std::vector<float> &ntab);
+        std::vector<float> &ntab, const float *lin_delta = nullptr);
 
 // One Euler step of MiniMaxH3Scheduler (euler_update_form="blend"), float32,
 // anchors pinned (`n_cond` leading video rows are copied, not stepped).

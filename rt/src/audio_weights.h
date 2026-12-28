@@ -26,7 +26,7 @@ constexpr int kBlocksPerStage = 3;
 constexpr int kBlocks = kStages * kBlocksPerStage;
 constexpr int kResTaps[3] = {3, 7, 11};          // resblock_kernel_sizes
 constexpr int kDil[3] = {1, 3, 5};               // resblock_dilation_sizes
-constexpr int kLatCh = 32, kLatFrames = 320;     // 8 s at 40 latents/s
+constexpr int kLatCh = 32, kLatFrames = 320;     // 8 s default at 40 latents/s; decoder buffers scale with lat_frames
 constexpr int kAudioCh = 2, kAudioLen = 256000;  // stereo, 32 kHz
 constexpr int kFilterTaps = 12;                  // alias-free resampler taps
 

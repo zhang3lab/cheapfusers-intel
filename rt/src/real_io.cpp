@@ -1,6 +1,8 @@
 // real_io.cpp -- .npy / .npz / safetensors readers (and an f32 .npy writer).
 #include "real_io.h"
 
+#include "json_value.h"
+
 #include <zlib.h>
 
 #include <algorithm>
@@ -20,150 +22,101 @@ static void die_io(const char *what, const std::string &err) {
     std::abort();
 }
 
-// ===========================================================================
-// minimal JSON (safetensors headers are flat; the index is list-of-strings)
-// ===========================================================================
-namespace json {
 
-struct Val;
-using Obj = std::vector<std::pair<std::string, Val>>;
-using Arr = std::vector<Val>;
+// Small metadata JSON files.  These are deliberately separate from the hot
+// safetensors/index readers and only used by model-variant resolution.
+namespace {
 
-struct Val {
-    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
-    bool b = false;
-    double num = 0;
-    std::string str;
-    std::vector<Val> arr;
-    std::vector<std::pair<std::string, Val>> obj;
-
-    const Val *get(const char *k) const {
-        if (t != OBJ) return nullptr;
-        for (auto &kv : obj)
-            if (kv.first == k) return &kv.second;
-        return nullptr;
-    }
-};
-
-struct Parser {
-    const char *p = nullptr;
-    const char *e = nullptr;
-    std::string err;
-
-    void ws() {
-        while (p < e && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
-    }
-    bool fail(const char *m) {
-        if (err.empty()) err = m;
+bool read_small_text(const std::string &path, std::string &out, std::string &err) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open " + path;
         return false;
     }
-    bool str(std::string &out) {
-        if (p >= e || *p != '"') return fail("expected string");
-        ++p;
-        out.clear();
-        while (p < e) {
-            char c = *p++;
-            if (c == '"') return true;
-            if (c != '\\') { out.push_back(c); continue; }
-            if (p >= e) return fail("truncated escape");
-            char x = *p++;
-            switch (x) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u': {
-                    if (e - p < 4) return fail("truncated \\u");
-                    unsigned v = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        char h = p[i];
-                        v <<= 4;
-                        if (h >= '0' && h <= '9') v |= unsigned(h - '0');
-                        else if (h >= 'a' && h <= 'f') v |= unsigned(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') v |= unsigned(h - 'A' + 10);
-                        else return fail("bad \\u");
-                    }
-                    p += 4;
-                    // only ASCII matters here
-                    out.push_back(v < 0x80 ? char(v) : '?');
-                    break;
-                }
-                default: return fail("bad escape");
-            }
-        }
-        return fail("unterminated string");
-    }
-    bool value(Val &v, int depth = 0) {
-        if (depth > 64) return fail("json too deep");
-        ws();
-        if (p >= e) return fail("eof");
-        char c = *p;
-        if (c == '{') {
-            ++p;
-            v.t = Val::OBJ;
-            ws();
-            if (p < e && *p == '}') { ++p; return true; }
-            for (;;) {
-                ws();
-                std::string k;
-                if (!str(k)) return false;
-                ws();
-                if (p >= e || *p != ':') return fail("expected :");
-                ++p;
-                v.obj.emplace_back(std::move(k), Val{});
-                if (!value(v.obj.back().second, depth + 1)) return false;
-                ws();
-                if (p < e && *p == ',') { ++p; continue; }
-                if (p < e && *p == '}') { ++p; return true; }
-                return fail("expected , or }");
-            }
-        }
-        if (c == '[') {
-            ++p;
-            v.t = Val::ARR;
-            ws();
-            if (p < e && *p == ']') { ++p; return true; }
-            for (;;) {
-                v.arr.emplace_back();
-                if (!value(v.arr.back(), depth + 1)) return false;
-                ws();
-                if (p < e && *p == ',') { ++p; continue; }
-                if (p < e && *p == ']') { ++p; return true; }
-                return fail("expected , or ]");
-            }
-        }
-        if (c == '"') { v.t = Val::STR; return str(v.str); }
-        if (e - p >= 4 && !std::strncmp(p, "true", 4)) { p += 4; v.t = Val::BOOL; v.b = true; return true; }
-        if (e - p >= 5 && !std::strncmp(p, "false", 5)) { p += 5; v.t = Val::BOOL; v.b = false; return true; }
-        if (e - p >= 4 && !std::strncmp(p, "null", 4)) { p += 4; v.t = Val::NUL; return true; }
-        {
-            char *endp = nullptr;
-            double d = std::strtod(p, &endp);
-            if (endp == p) return fail("bad value");
-            p = endp;
-            v.t = Val::NUM;
-            v.num = d;
-            return true;
-        }
-    }
-};
-
-static bool parse(const char *s, size_t n, Val &out, std::string &err) {
-    Parser P;
-    P.p = s;
-    P.e = s + n;
-    if (!P.value(out)) {
-        err = P.err.empty() ? "json error" : P.err;
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        err = "cannot seek " + path;
         return false;
     }
+    const long n = std::ftell(f);
+    if (n < 0) {
+        std::fclose(f);
+        err = "cannot size " + path;
+        return false;
+    }
+    std::rewind(f);
+    out.resize(size_t(n));
+    if (n && std::fread(out.data(), 1, size_t(n), f) != size_t(n)) {
+        std::fclose(f);
+        err = "short read " + path;
+        return false;
+    }
+    std::fclose(f);
     return true;
 }
 
-}  // namespace json
+bool json_file_lookup(const std::string &path, const std::string &dotted,
+        json::Val &out, bool &found, std::string &err) {
+    std::string text;
+    if (!read_small_text(path, text, err)) return false;
+    json::Val root;
+    if (!json::parse(text.data(), text.size(), root, err)) {
+        err = path + ": " + err;
+        return false;
+    }
+    const json::Val *cur = &root;
+    size_t pos = 0;
+    while (pos < dotted.size()) {
+        const size_t dot = dotted.find('.', pos);
+        const std::string key = dotted.substr(pos, dot == std::string::npos ? dot : dot - pos);
+        if (cur->t != json::Val::OBJ) {
+            found = false;
+            return true;
+        }
+        cur = cur->get(key.c_str());
+        if (!cur) {
+            found = false;
+            return true;
+        }
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    out = *cur;
+    found = true;
+    return true;
+}
+
+}  // namespace
+
+bool json_file_get_string(const std::string &path, const std::string &dotted,
+        std::string &out, bool &found, std::string &err) {
+    json::Val v;
+    if (!json_file_lookup(path, dotted, v, found, err)) return false;
+    if (!found) return true;
+    if (v.t != json::Val::STR) {
+        err = path + ": " + dotted + " is not a string";
+        return false;
+    }
+    out = v.str;
+    return true;
+}
+
+bool json_file_get_kind(const std::string &path, const std::string &dotted,
+        std::string &kind, bool &found, std::string &err) {
+    json::Val v;
+    if (!json_file_lookup(path, dotted, v, found, err)) return false;
+    if (!found) return true;
+    switch (v.t) {
+        case json::Val::NUL: kind = "null"; break;
+        case json::Val::BOOL: kind = "bool"; break;
+        case json::Val::NUM: kind = "number"; break;
+        case json::Val::STR: kind = "string"; break;
+        case json::Val::ARR: kind = "array"; break;
+        case json::Val::OBJ: kind = "object"; break;
+        default: kind = "?"; break;
+    }
+    return true;
+}
 
 // ===========================================================================
 // npy
@@ -373,6 +326,11 @@ bool npy_write_u8(const std::string &path, const uint8_t *data,
     return npy_write_raw(path, data, shape, "|u1", 1, err);
 }
 
+bool npy_write_i32(const std::string &path, const int32_t *data,
+        const std::vector<int64_t> &shape, std::string &err) {
+    return npy_write_raw(path, data, shape, "<i4", 4, err);
+}
+
 bool npy_write_u32(const std::string &path, const uint32_t *data,
         const std::vector<int64_t> &shape, std::string &err) {
     return npy_write_raw(path, data, shape, "<u4", 4, err);
@@ -514,7 +472,14 @@ bool SafeTensors::open(const std::string &path_, std::string &err) {
     const uint8_t *data = base + 8 + hlen;
     size_t data_bytes = map_bytes - 8 - size_t(hlen);
     for (auto &kv : root.obj) {
-        if (kv.first == "__metadata__") continue;
+        if (kv.first == "__metadata__") {
+            if (kv.second.t == json::Val::OBJ) {
+                for (auto &m : kv.second.obj)
+                    if (m.second.t == json::Val::STR)
+                        metadata.emplace_back(m.first, m.second.str);
+            }
+            continue;
+        }
         const json::Val &v = kv.second;
         const json::Val *dt = v.get("dtype");
         const json::Val *sh = v.get("shape");
@@ -539,6 +504,7 @@ void SafeTensors::close() {
     map_bytes = 0;
     names.clear();
     tensors.clear();
+    metadata.clear();
     path.clear();
 }
 
@@ -582,6 +548,12 @@ void SafeTensors::drop_page_cache() const {
 const StTensor *SafeTensors::find(const std::string &name) const {
     for (size_t i = 0; i < names.size(); ++i)
         if (names[i] == name) return &tensors[i];
+    return nullptr;
+}
+
+const std::string *SafeTensors::meta(const char *key) const {
+    for (auto &kv : metadata)
+        if (kv.first == key) return &kv.second;
     return nullptr;
 }
 

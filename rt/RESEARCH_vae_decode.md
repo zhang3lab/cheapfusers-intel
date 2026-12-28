@@ -836,6 +836,11 @@ sm[lid] = sq;
 教训：**同一块 SLM 被两次归约复用时，读结果和下一次写之间要有 barrier**。`vae_rms_norm` 只有一次归约、
 `vae_qk_rope` 的循环末尾有 barrier，所以只有 layer_norm 中招。
 
+> **2026-12-26 备注**：同一个“两次 SLM 归约复用同一块数组、读完 sum 到写 sq 少一个
+> barrier”的 bug 后来在 Qwen3-VL 的 `qwen_layer_norm_bf16` 又出现一次
+> （image/video repeat 非 bit-exact）；补回 barrier 后逐位相同。它和 **§16.9** 的
+> oneDNN packed-panel / 队列缺 `IN_ORDER` 根因无关，见 `QWEN3VL.md` §5.1/§7.1。
+
 ### 14.4 耗时（一个 tile clip，36 层）
 
 **14.4 s**，其中：
@@ -1233,6 +1238,10 @@ VAE_SKIP=442 VAE_JIT_ONLY=ff1 ./build/vae_jit_probe <vae_dir> <x_out_48.npy> 15 
   所以不存在 `vae_layer_norm` 里那段注释说的那个 bug（"快 lane 覆盖 `sm[0]`、慢 lane 还在读"）。
 * `vae_layer_norm` 已经带了那个修复（显式 barrier），`vae_qk_rope` 的多 head 循环末尾也有
   （"sm is reused by the next head"）—— 这两处都对。
+  > **2026-12-26 备注**：这个“两次归约复用同一块数组少 barrier”的同类 bug 后来在
+  > Qwen3-VL 的 `qwen_layer_norm_bf16` 又出现一次（Qwen image/video repeat 非
+  > bit-exact）；补回后逐位相同。它不是本节 §16.9 的 GEMM packed-panel/`IN_ORDER`
+  > 根因。见 `QWEN3VL.md` §5.1/§7.1。
 * 查出来的**真正缺陷是两个"参数依赖上一次 launch"的隐患**（不会算错值，但改动时必踩）：
   `k_norm` 的 dst 参数 `arg_ptr(2, ...)` 只在 stage-0 分支里设过，norm2 那次靠"上一次留下的值"；
   `k_norm.group_size(256)` 同样没有在 norm2 处重设。两处现在都显式写回（§16.9.6 第 4 条）。
@@ -1512,6 +1521,11 @@ tile 每个都跨卡），输出仍然逐位相同。
 
 ### 17.3 tile 几何（落地值）
 
+> **2026-12-27:** `vae_decode.cpp` now derives this plan for any target
+> latent geometry with the reference `_split_tiles(axis, 256, 64)`.  The table
+> below is the 768×1344 instance; axes shorter than 256 px are rejected because
+> the reference would decode that axis as one smaller tile.
+
 | 轴 | 起点（px / latent） | 重叠（px / latent） | 每块保留 |
 |---|---|---|---|
 | x（W=1344） | 0/0, 176/11, 352/22, 528/33, 704/44, 896/56, 1088/68 | 80/5 ×4, 64/4 ×2 | 前 6 块裁掉右侧 5/5/5/5/4/4 个 latent |
@@ -1766,6 +1780,12 @@ TODO_11 §4 的收尾实现在 12-14 落地，整片仍保持 **79.95 dB / 98.70
 | 逐 stage 对拍 | 52 个 tensor 全部比过，**最差 108.11 dB**（`resblocks.7`） |
 | 耗时 | decode **2.3 s**；12-14 M4 集成 **2.5-2.8 s**（含 ~0.9 s runner init）；conv 2.14 s / alias-free 0.10 s |
 | 权重 | **247.7 MiB** f32 arena（172 个 weight_norm 已折叠），stage buffer 109 MiB，im2col chunk 64 MiB |
+
+> **2026-12-28:** the runner now sizes its seven stage buffers and alias-free
+> scratch from the actual target `lat_frames` instead of the fixed 320-latent /
+> 256000-sample 8 s fixture.  The default 320/256000 remains the 8 s case.
+> Verified with T2VA 10 s (405 latents -> 324000 samples, 2.9 s decode) and the
+> 192-frame I2VA run.
 
 比 §5.2 的"SNR ≥ 60 dB"高 60 dB，因为参考与实现都是 f32，剩下的只是求和顺序（和 torch 的跨后端 122.7 dB 同一量级）。
 这和"fp16 只有 46 dB"并不矛盾：低精度是**精度**的锅，不是实现的锅。

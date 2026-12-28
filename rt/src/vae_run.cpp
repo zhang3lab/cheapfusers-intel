@@ -24,19 +24,22 @@ const float kLatStd[kLatent] = {
     0.719739974f, 0.693629324f, 2.96109509f, 2.76941991f, 3.04961848f, 2.10880542f, 3.27622628f,
     3.1627357f, 2.2816813f, 2.61278439f};
 
-void unpatchify(const float *rows96, float *z, int lat_frames, int skip_first) {
-    constexpr int kHalfH = kLatH / 2, kHalfW = kLatW / 2;   // 24 x 42 packed patches
+void unpatchify(const float *rows96, float *z, int lat_frames, int skip_first,
+                int latent_h, int latent_w) {
+    const int half_h = latent_h / 2, half_w = latent_w / 2;   // packed patches per frame
+    const size_t frame_patches = size_t(half_h) * size_t(half_w);
+    const size_t frame_cells = size_t(latent_h) * size_t(latent_w);
     for (int t = 0; t < lat_frames; ++t) {
-        const float *fr = rows96 + size_t(t + skip_first) * 1008 * 96;   // skip a conditioning keyframe
-        for (int a = 0; a < kHalfH; ++a)
-            for (int b = 0; b < kHalfW; ++b) {
-                const float *v = fr + (size_t(a) * kHalfW + b) * 96;
+        const float *fr = rows96 + size_t(t + skip_first) * frame_patches * 96;   // skip a conditioning keyframe
+        for (int a = 0; a < half_h; ++a)
+            for (int b = 0; b < half_w; ++b) {
+                const float *v = fr + (size_t(a) * size_t(half_w) + b) * 96;
                 for (int ch = 0; ch < kLatent; ++ch) {
-                    float *dst = z + (size_t(ch) * size_t(lat_frames) + t) * (kLatH * kLatW);
+                    float *dst = z + (size_t(ch) * size_t(lat_frames) + t) * frame_cells;
                     const float s = kLatStd[ch], m = kLatMean[ch];
                     for (int dy = 0; dy < 2; ++dy)
                         for (int dx = 0; dx < 2; ++dx)
-                            dst[(a * 2 + dy) * kLatW + b * 2 + dx] = v[ch * 4 + dy * 2 + dx] * s + m;
+                            dst[(a * 2 + dy) * latent_w + b * 2 + dx] = v[ch * 4 + dy * 2 + dx] * s + m;
                 }
             }
     }
@@ -237,7 +240,8 @@ void Runner::warmup() {
     submit_wait(c);
 }
 
-void Runner::set_z(const float *z, int th0, int tw0, int clip0, int nclips_, int lat_frames) {
+void Runner::set_z(const float *z, int th0, int tw0, int clip0, int nclips_, int lat_frames,
+                   int latent_h, int latent_w) {
     nclips = nclips_ < 1 ? 1 : (nclips_ > kClipsPerPass ? kClipsPerPass : nclips_);
     rows = nclips * kClipRows;
     // proj_in input [(clip)(t,h,w)][24] -> [nclips * kTokens][2048] in one staging buffer
@@ -250,10 +254,12 @@ void Runner::set_z(const float *z, int th0, int tw0, int clip0, int nclips_, int
                 for (int ww = 0; ww < kTW; ++ww) {
                     const int m = (t * kTH + hh) * kTW + ww;
                     const float *src =
-                            z + size_t(tf) * (kLatH * kLatW) + size_t(th0 + hh) * kLatW + (tw0 + ww);
+                            z + size_t(tf) * (size_t(latent_h) * size_t(latent_w)) +
+                            size_t(th0 + hh) * size_t(latent_w) + size_t(tw0 + ww);
                     for (int ch = 0; ch < kLatent; ++ch)
                         a[size_t(c) * kTokens * kLatent + size_t(m) * kLatent + ch] =
-                                src[size_t(ch) * size_t(lat_frames) * kLatH * kLatW];
+                                src[size_t(ch) * size_t(lat_frames) * size_t(latent_h) *
+                                    size_t(latent_w)];
                 }
         }
     }

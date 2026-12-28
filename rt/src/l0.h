@@ -77,6 +77,9 @@ struct Buf {
 // counts for the report
 extern size_t g_dev_bytes;
 extern size_t g_host_pinned_bytes;
+// High-water marks across the whole process (P0-4 phase/peak reporting).
+extern size_t g_dev_peak_bytes;
+extern size_t g_host_pinned_peak_bytes;
 
 struct Module {
     ze_module_handle_t mod = nullptr;

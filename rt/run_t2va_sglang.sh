@@ -8,28 +8,31 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-# Model and fixture paths are not part of the release.  Override them with the
-# environment variables below (the direct rt invocation uses --model / --case /
-# --steps-dir and the other flags).
-MODEL=${MODEL:-/mnt/dache/models/MiniMax-H3/transformer}
-VAE_MODEL=${VAE_MODEL:-/mnt/dache/models/MiniMax-H3/vae}
-AUDIO_VAE_MODEL=${AUDIO_VAE_MODEL:-/mnt/dache/models/MiniMax-H3/audio_vae}
-FIXTURES=${FIXTURES:-$ROOT/../fixtures}
-CASE=${CASE:-$FIXTURES/h3/case-T2VA-sglang-5s}
+CASE=${CASE:-$ROOT/fixtures/h3/case-T2VA-sglang-5s}
 STEPS_DIR=${STEPS_DIR:-$CASE/denoise_steps_37_b50}
 OUT=${OUT:-$ROOT/out/t2va_sglang_p4_s49_rollout}
+MODEL=${MODEL:-/mnt/dache/models/MiniMax-H3/transformer}
+MODEL_VARIANT=${MODEL_VARIANT:-fl2va}
 CARDS=${CARDS:-4}
 NSTEPS=${NSTEPS:-49}
-# Optional precomputed packages (TODO_14/TODO_16): the weight reservoir is
-# mmap'd and page/PTE-warmed, and the 97-slot AdaLN cache skips the on-the-fly
-# projections.  They are not shipped in this release; set WEIGHT_PKG=/path and
-# ADALN_PKG=/path if you have them, otherwise the runtime computes on the fly.
-WEIGHT_PKG=${WEIGHT_PKG-}
-ADALN_PKG=${ADALN_PKG-}
+# Precomputed packages are the default path (TODO_14/TODO_16): the weight
+# reservoir is mmap'd and page/PTE-warmed, and the 97-slot AdaLN cache skips
+# the on-the-fly projections.  Set WEIGHT_PKG= or ADALN_PKG= to disable either
+# and recompute it in-process.
+WEIGHT_PKG=${WEIGHT_PKG-$ROOT/out/pkg_t2va_w.cinfba}
+ADALN_PKG=${ADALN_PKG-$ROOT/out/pkg_t2va_a49.cinfba}
 # Precomputed f16/f32 VAE weight image (4.85 GB).  First use builds it from the
 # checkpoint and saves it here; later runs load it instead of reading/transposing
 # the 9.7 GB safetensors.  Set VAE_IMAGE= to disable the cache.
 VAE_IMAGE=${VAE_IMAGE-$ROOT/out/vae_w16.bin}
+# Optional community H3 LoRA.  LORA is a safetensors path, optionally with
+# :strength.  LORA_STRENGTH overrides it when set; otherwise the CLI default
+# (1.0, or the path suffix) applies.  v1 accepts one adapter.  The optional
+# LORA_QKV_LAYOUT / LORA_COMPUTE values are passed through when set.
+LORA=${LORA-}
+LORA_STRENGTH=${LORA_STRENGTH-}
+LORA_QKV_LAYOUT=${LORA_QKV_LAYOUT-}
+LORA_COMPUTE=${LORA_COMPUTE-}
 
 set +u
 source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
@@ -37,17 +40,10 @@ set -u
 
 cd "$HERE"
 make -s kernels
-if [ ! -f build/den/prod_whole_def.bin ] || [ ! -f build/den64/prod_whole_def.bin ]; then
-    make -s attn-bins
-fi
 make -s -j"$(nproc)" build/rt
-mkdir -p "$OUT"
-if [ -n "$VAE_IMAGE" ]; then
-    mkdir -p "$(dirname "$VAE_IMAGE")"
-fi
 
 ARGS=(--real --cards "$CARDS" \
-    --model "$MODEL" --vae "$VAE_MODEL" --audio-vae "$AUDIO_VAE_MODEL" \
+    --model "$MODEL" --model-variant "$MODEL_VARIANT" \
     --case "$CASE" --steps-dir "$STEPS_DIR" \
     --resident 50 --blocks 50 --nsteps "$NSTEPS" --step 0 --rollout \
     --vae-decode --real-out "$OUT")
@@ -67,5 +63,15 @@ if [ -n "$ADALN_PKG" ]; then
 fi
 if [ -n "$VAE_IMAGE" ]; then
     ARGS+=(--vae-image "$VAE_IMAGE")
+fi
+if [ -n "$LORA" ]; then
+    if [ ! -f "$LORA" ]; then
+        echo "run_t2va_sglang: LoRA not found: $LORA" >&2
+        exit 1
+    fi
+    ARGS+=(--lora "$LORA")
+    if [ -n "$LORA_STRENGTH" ]; then ARGS+=(--lora-strength "$LORA_STRENGTH"); fi
+    if [ -n "$LORA_QKV_LAYOUT" ]; then ARGS+=(--lora-qkv-layout "$LORA_QKV_LAYOUT"); fi
+    if [ -n "$LORA_COMPUTE" ]; then ARGS+=(--lora-compute "$LORA_COMPUTE"); fi
 fi
 exec ./build/rt "${ARGS[@]}"

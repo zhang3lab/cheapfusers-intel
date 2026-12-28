@@ -286,6 +286,75 @@ __kernel void silu_mul_b(__global const ushort *src, __global ushort *dst, int F
     dst[(size_t)m * F + j] = (ushort)(as_uint(v) >> 16);
 }
 
+/* LoRA side-branch epilogue: base[row, col0:col0+cols] += scale * delta.
+ * The base tile may be bf16 (default) or f32 (RT_GEMM_DST=f32). */
+__kernel void lora_add_bf16(__global ushort *base, __global const float *delta,
+                            float scale, unsigned rows, unsigned cols,
+                            unsigned stride, unsigned col0, unsigned delta_stride) {
+    unsigned n = rows * cols;
+    unsigned i = get_global_id(0) * 8u;
+    if (i >= n) return;
+    unsigned r = i / cols;
+    unsigned c = i - r * cols;
+    if (c + 8u <= cols && i + 8u <= n) {
+        size_t bi = (size_t)r * stride + col0 + c;
+        const __global ushort8 *bp = (const __global ushort8 *)(base + bi);
+        const __global float8 *dp = (const __global float8 *)(delta + (size_t)r * delta_stride + c);
+        ushort8 o;
+        o.s0 = f2bf_o(as_float((uint)bp->s0 << 16) + scale * dp->s0);
+        o.s1 = f2bf_o(as_float((uint)bp->s1 << 16) + scale * dp->s1);
+        o.s2 = f2bf_o(as_float((uint)bp->s2 << 16) + scale * dp->s2);
+        o.s3 = f2bf_o(as_float((uint)bp->s3 << 16) + scale * dp->s3);
+        o.s4 = f2bf_o(as_float((uint)bp->s4 << 16) + scale * dp->s4);
+        o.s5 = f2bf_o(as_float((uint)bp->s5 << 16) + scale * dp->s5);
+        o.s6 = f2bf_o(as_float((uint)bp->s6 << 16) + scale * dp->s6);
+        o.s7 = f2bf_o(as_float((uint)bp->s7 << 16) + scale * dp->s7);
+        *(__global ushort8 *)(base + bi) = o;
+        return;
+    }
+    for (unsigned j = 0; j < 8u && i + j < n; ++j) {
+        unsigned idx = i + j;
+        unsigned rr = idx / cols;
+        unsigned cc = idx - rr * cols;
+        size_t bi = (size_t)rr * stride + col0 + cc;
+        float b = as_float((uint)base[bi] << 16);
+        base[bi] = f2bf_o(b + scale * delta[(size_t)rr * delta_stride + cc]);
+    }
+}
+
+__kernel void lora_add_f32(__global float *base, __global const float *delta,
+                           float scale, unsigned rows, unsigned cols,
+                           unsigned stride, unsigned col0, unsigned delta_stride) {
+    unsigned n = rows * cols;
+    unsigned i = get_global_id(0) * 8u;
+    if (i >= n) return;
+    unsigned r = i / cols;
+    unsigned c = i - r * cols;
+    if (c + 8u <= cols && i + 8u <= n) {
+        size_t bi = (size_t)r * stride + col0 + c;
+        const __global float8 *bp = (const __global float8 *)(base + bi);
+        const __global float8 *dp = (const __global float8 *)(delta + (size_t)r * delta_stride + c);
+        float8 o = *bp;
+        o.s0 += scale * dp->s0;
+        o.s1 += scale * dp->s1;
+        o.s2 += scale * dp->s2;
+        o.s3 += scale * dp->s3;
+        o.s4 += scale * dp->s4;
+        o.s5 += scale * dp->s5;
+        o.s6 += scale * dp->s6;
+        o.s7 += scale * dp->s7;
+        *(__global float8 *)(base + bi) = o;
+        return;
+    }
+    for (unsigned j = 0; j < 8u && i + j < n; ++j) {
+        unsigned idx = i + j;
+        unsigned rr = idx / cols;
+        unsigned cc = idx - rr * cols;
+        size_t bi = (size_t)rr * stride + col0 + cc;
+        base[bi] += scale * delta[(size_t)rr * delta_stride + cc];
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * MiniMax-H3 block pieces
  * ------------------------------------------------------------------------- */

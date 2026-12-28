@@ -1,9 +1,9 @@
-// vae_decode.h -- the M4 full-video decode: 28 tiles x 11 clips, temporal blend on
+// vae_decode.h -- the M4 full-video decode: spatial tile plan, temporal blend on
 // the card, spatial blend on the host, uint8 frames out.
 //
-// Geometry is the reference's own (`_split_tiles(1344, 256, 64)` and
-// `_split_tiles(768, 256, 64)`): 7 columns x 4 rows of 256 px tiles, with the
-// reference's 80/80/80/80/64/64 (x) and 96/80/80 (y) overlaps.  Tiles are dealt
+// The spatial tile plan is the reference's own `_split_tiles(length, 256, 64)`
+// for the target latent's pixel size: the smallest number of 256 px tiles that
+// cover each axis, with the slack distributed in latent steps.  Tiles are dealt
 // to the cards dynamically; a completed tile is D2H'd as f32 pixel frames and
 // stitched on the host exactly like `_stitch_tiles` (blend the top overlap with
 // the raw tile above, then the left overlap with the raw tile to the left, then
@@ -15,6 +15,7 @@
 
 #include "audio_weights.h"
 #include "l0.h"
+#include "vae_run.h"
 
 namespace vae {
 
@@ -23,16 +24,19 @@ struct DecodeStats {
     int tiles = 0;
 };
 
-// `rows96` = the packed latent file, [skip_first + lat_frames][1008 patches][96].
-// I2VA/fl2va stores the conditioning keyframe first (skip_first=1); T2VA has
-// only generated frames (skip_first=0). `lat_frames` must be 5n+2. Writes
-// `out_u8` (uint8 [lat_frames/5*17+5][768][1344][3]) and, when `out_sample_f32`
-// is non-empty, 4 sample frames in [0,1] f32.
+// `rows96` = the packed latent file, [skip_first + lat_frames][(H/2)(W/2) patches][96]
+// for the target latent geometry (`latent_h` x `latent_w`).  A legacy
+// I2VA/fl2va fixture stores the conditioning keyframe first (skip_first=1); the
+// input-pack path has no leading keyframe row and passes skip_first=0.
+// `lat_frames` must be 5n+2.  Writes `out_u8` (uint8 [nFrames][H][W][3]) and,
+// when `out_sample_f32` is non-empty, 4 sample frames in [0,1] f32.  Each target
+// axis must be at least the 256 px decoder tile (latent >= 16).
 // `vae_image`: optional precomputed VAE weight image (see vae_weights.h).
 bool decode_video(Ze &ze, const std::string &vae_dir, const float *rows96, int ncards,
                   const std::string &out_u8, const std::string &out_sample_f32, DecodeStats &st,
                   std::string &err, int lat_frames = 57, int skip_first = 1,
-                  const std::string &vae_image = "");
+                  const std::string &vae_image = "", int latent_h = kLatH,
+                  int latent_w = kLatW);
 
 // The audio VAE (BigVGAN, all f32) on card 0: `audio_rows` is the packed
 // [2*latents][32] row layout (stereo channel-major).  Writes `out_audio` as a

@@ -54,8 +54,8 @@ Shapes make_shapes(const Config &cfg) {
     s.F = cfg.ffn;
     s.qkv_n = 3 * s.di;
     s.ff_n = 2 * s.F;
-    s.adaln_n = cfg.real ? cfg.adaln_n : 0;
-    s.temb_dim = cfg.real ? cfg.temb_dim : 0;
+    s.adaln_n = cfg.adaln_n;
+    s.temb_dim = cfg.temb_dim;
 
     if (cfg.S_real) {
         if (cfg.S_real > s.S) die("S_real=%d > S=%d (padded length)", cfg.S_real, s.S);

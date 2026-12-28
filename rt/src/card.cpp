@@ -88,7 +88,7 @@ A2A make_a2a(const Shapes &s) {
     return a;
 }
 
-size_t fixed_device_bytes(const Shapes &s, bool dst_bf16, bool h3) {
+size_t fixed_device_bytes(const Shapes &s, bool dst_bf16) {
     size_t b = 0;
     b += s.x_bf16 * 2;                 // x, y
     b += s.qkv_bf16;
@@ -100,7 +100,7 @@ size_t fixed_device_bytes(const Shapes &s, bool dst_bf16, bool h3) {
     b += size_t(s.attn_slots) * (s.attn_state + s.attn_ml);
     b += s.a_q_send * 2;               // send_dev (qkv then o, reused)
     b += s.w_scratch;
-    if (h3) b += 2 * size_t(s.S) * 96 * 4;   // 3-axis RoPE cos/sin
+    b += 2 * size_t(s.S) * 96 * 4;   // 3-axis RoPE cos/sin
     return b;
 }
 
@@ -122,80 +122,11 @@ void CardRun::init(Shared &sh_, int idx) {
                                  : "50x3 static H table");
     alloc_bufs();
     load_kernels();
-    if (!cfg().overlap_fetch)
-        stage_.init(*sh->z, s(), sh->w->layout, *sh->w, fmt("c%d", c).c_str());
-    h3_ = cfg().h3_block && s().d % 8 == 0;
-    if (cfg().real) {
-        h3_ = true;
+    stage_.init(*sh->z, s(), sh->w->layout, *sh->w, fmt("c%d", c).c_str());
+    {
         const int S = s().S, F = 16, rope = 2 * 3 * F;
         rope_c_.dev_alloc(*sh->z, card->dev, size_t(S) * rope * 4, "rope_c");
         rope_s_.dev_alloc(*sh->z, card->dev, size_t(S) * rope * 4, "rope_s");
-        h3_rope_dim_ = rope;
-    } else if (h3_) {
-        // Synthetic adaLN table: the real block projects the timestep embedding
-        // into six [d] modulation vectors per (timestep, modality) row, and the
-        // packed rows all share one video row, so one [6][d] table per block is
-        // the right shape.  a = norm_weight * (1 + scale), b = shift, and the
-        // gates are kept near 1 so 50 residual layers stay finite.
-        const int d = s().d;
-        ada_.dev_alloc(*sh->z, card->dev, size_t(6) * d * sizeof(float), "ada");
-        std::vector<float> h(size_t(6) * d);
-        Rng rng(uint64_t(cfg().seed) * 7919u + 13u);
-        for (int k = 0; k < 6; ++k)
-            for (int j = 0; j < d; ++j) {
-                const float u = rng.uni();
-                float v;
-                if (k == 0 || k == 3) v = (1.0f + 0.1f * (u - 0.5f)) * (1.0f + 0.2f * (rng.uni() - 0.5f));
-                else if (k == 1 || k == 4) v = 0.2f * (u - 0.5f);
-                else v = 0.5f + 0.5f * u;
-                h[size_t(k) * d + j] = v;
-            }
-        // QK-RMSNorm weights and the 3-axis RoPE table (diffusers
-        // MiniMaxH3RotaryPosEmbed: inv_freq over rope_freq_dim, three axes
-        // concatenated then duplicated, rotate_half over the first 2*3*F dims).
-        const int dh = s().dh;
-        const int F = 16, rope = 2 * 3 * F;
-        qkw_.dev_alloc(*sh->z, card->dev, size_t(2) * dh * sizeof(float), "qkw");
-        std::vector<float> wq(size_t(2) * dh);
-        for (int k = 0; k < 2; ++k)
-            for (int j = 0; j < dh; ++j) wq[size_t(k) * dh + j] = 1.0f + 0.1f * (rng.uni() - 0.5f);
-        Buf wb;
-        wb.host_alloc(*sh->z, wq.size() * sizeof(float), "qkw_h");
-        std::memcpy(wb.p, wq.data(), wq.size() * sizeof(float));
-        copy_h2d(*card, qkw_.p, wb.p, wb.bytes);
-        submit_wait(*card);
-        // synthetic position ids: a 48 x 84 frame grid, frames along t
-        const int S = s().S;
-        std::vector<float> cs(size_t(S) * rope), sn(size_t(S) * rope);
-        std::vector<float> inv(F);
-        for (int i = 0; i < F; ++i) inv[i] = std::pow(10000.0f, -float(2 * i) / float(2 * F));
-        for (int r = 0; r < S; ++r) {
-            const float pos[3] = {float(r / 4032), float((r % 4032) / 84), float(r % 84)};
-            for (int j = 0; j < rope; ++j) {
-                const int jj = j % (3 * F);
-                const float ang = pos[jj / F] * inv[jj % F];
-                cs[size_t(r) * rope + j] = std::cos(ang);
-                sn[size_t(r) * rope + j] = std::sin(ang);
-            }
-        }
-        rope_c_.dev_alloc(*sh->z, card->dev, cs.size() * sizeof(float), "rope_c");
-        rope_s_.dev_alloc(*sh->z, card->dev, sn.size() * sizeof(float), "rope_s");
-        Buf cb, sb;
-        cb.host_alloc(*sh->z, cs.size() * sizeof(float), "rope_ch");
-        sb.host_alloc(*sh->z, sn.size() * sizeof(float), "rope_sh");
-        std::memcpy(cb.p, cs.data(), cs.size() * sizeof(float));
-        std::memcpy(sb.p, sn.data(), sn.size() * sizeof(float));
-        copy_h2d(*card, rope_c_.p, cb.p, cb.bytes);
-        copy_h2d(*card, rope_s_.p, sb.p, sb.bytes);
-        submit_wait(*card);
-        h3_rope_dim_ = rope;
-        logf("card %d: H3 block tables: ada %.0f KB, rope cos+sin %.1f MB", c,
-                (6.0 * d * 4) / 1024.0, 2.0 * cs.size() * 4 / 1e6);
-        Buf hb;
-        hb.host_alloc(*sh->z, h.size() * sizeof(float), "ada_h");
-        std::memcpy(hb.p, h.data(), h.size() * sizeof(float));
-        copy_h2d(*card, ada_.p, hb.p, hb.bytes);
-        submit_wait(*card);
     }
     gemm_.init(*card, sh->z->driver, sh->z->ctx);
     gemm_.set_weight_scale(float(cfg().weight_scale));
@@ -232,7 +163,6 @@ void CardRun::alloc_bufs() {
     qkv_cnt_.dev_alloc(*sh->z, card->dev, 4096, "qkv_cnt");
     qkv_cnt_h_.host_alloc(*sh->z, 4096, "qkv_cnt_h");
     w_scratch_.dev_alloc(*sh->z, card->dev, S.w_scratch, "w_scratch");
-    if (cfg().overlap_fetch) w_scratch2_.dev_alloc(*sh->z, card->dev, S.w_scratch, "w_scratch2");
     // the driver refuses single allocations above ~3-4 GiB, so split the cache
     size_t cache_total = sh->wlayout->cache_total;
     const size_t PIECE = 2ull << 30;
@@ -252,9 +182,6 @@ void CardRun::load_kernels() {
     kcast_ = Kernel{pack_mod_.kernel("f32_to_bf16")};
     ksilu_ = Kernel{pack_mod_.kernel("silu_mul")};
     ksilu_b_ = Kernel{pack_mod_.kernel("silu_mul_b")};
-    krms_ = Kernel{pack_mod_.kernel("rms_ada")};
-    kres_ = Kernel{pack_mod_.kernel("res_gate")};
-    kqkr_ = Kernel{pack_mod_.kernel("qk_norm_rope")};
     // real-input path: round-to-nearest variants + per-row adaLN tables
     kqkr_rn_ = Kernel{pack_mod_.kernel("qk_norm_rope_rn")};
     krms_r_ = Kernel{pack_mod_.kernel("rms_ada_rows")};
@@ -266,6 +193,8 @@ void CardRun::load_kernels() {
     kzero_ = Kernel{pack_mod_.kernel("zero_bf16")};
     kbias_ = Kernel{pack_mod_.kernel("bias_cast_bf16")};
     kb2f_ = Kernel{pack_mod_.kernel("bf16_to_f32")};
+    klora_add_bf16_ = Kernel{pack_mod_.kernel("lora_add_bf16")};
+    klora_add_f32_ = Kernel{pack_mod_.kernel("lora_add_f32")};
     kunshard_ = Kernel{pack_mod_.kernel("unshard_o")};
     if (qkv_comp_) {
         kqkv_enc_ = Kernel{pack_mod_.kernel("qkv_comp_encode")};
@@ -297,6 +226,104 @@ void CardRun::shutdown() {
 void CardRun::sync_after(const char *name, double t0) {
     submit_wait(*card);
     sh->trace.add(name, t0, now_ms());
+}
+
+// ---- community LoRA runtime ----------------------------------------------
+void CardRun::lora_fetch_slot(int slot) {
+    const H3LoraAdapter *la = sh ? sh->lora : nullptr;
+    if (!la || slot < 0 || la->strength == 0.0f || size_t(slot) >= la->slot_off.size()) return;
+    const size_t bytes = la->slot_bytes[size_t(slot)];
+    if (!bytes) return;
+    if (lora_factors_.bytes < bytes || lora_pin_.bytes < bytes)
+        die("card %d: LoRA slot %d needs %zu bytes, buffer %zu/%zu", c, slot, bytes,
+                lora_factors_.bytes, lora_pin_.bytes);
+    const double t0 = now_ms();
+    std::memcpy(lora_pin_.p, la->factors.data() + la->slot_off[size_t(slot)], bytes);
+    copy_h2d(*card, lora_factors_.p, lora_pin_.p, bytes);
+    submit_wait(*card);
+    sh->trace.add("lora_fetch", t0, now_ms());
+    if (getenv("RT_TRACE"))
+        logf("[c%d] lora slot %d: %.1f MiB in %.2f ms", c, slot, bytes / 1048576.0,
+                now_ms() - t0);
+}
+
+// Add the canonical LoRA side branch for one target kind.  `x` is the bf16
+// activation chunk (M rows, m.in columns), `base` is the destination buffer
+// and `base_stride` its row stride in elements.  Modules are applied in the
+// order the loader packed them (out_begin order), which is deterministic.
+void CardRun::lora_apply(H3LoraTargetKind kind, const void *x, int M, void *base,
+        int base_stride, bool base_bf16) {
+    const H3LoraAdapter *la = sh ? sh->lora : nullptr;
+    if (!la || la->strength == 0.0f || lora_slot_ < 0 ||
+            size_t(lora_slot_) >= la->slot_off.size())
+        return;
+    const bool f32 = la->compute == H3LoraCompute::F32;
+    const int adt = f32 ? 0 : 1;
+    const int cdt_h = f32 ? 0 : 1;
+    const size_t be = base_bf16 ? 2 : 4;
+    const bool trace = getenv("RT_LORA_TRACE") != nullptr;
+    double ta = 0, tb = 0, te = 0, tsa = 0, tsb = 0;
+    const double t_apply0 = now_ms();
+    int nmod = 0, nsub = 0;
+    for (const auto &m : la->modules) {
+        if (m.slot != lora_slot_ || m.kind != kind) continue;
+        if (m.in <= 0 || m.rank <= 0 || m.out_rows <= 0) continue;
+        const float scale = la->strength * (m.alpha / float(m.rank));
+        if (scale == 0.0f) continue;
+        const size_t slot_off = la->slot_off[size_t(lora_slot_)];
+        if (m.a_off < slot_off || m.b_off < slot_off ||
+                m.b_off - slot_off + size_t(m.out_rows) * size_t(m.rank) * (f32 ? 4 : 2) >
+                        lora_factors_.bytes)
+            die("card %d: LoRA slot %d has out-of-range factor offset", c, lora_slot_);
+        const uint8_t *A = (const uint8_t *)lora_factors_.p + (m.a_off - slot_off);
+        const uint8_t *B = (const uint8_t *)lora_factors_.p + (m.b_off - slot_off);
+        ++nmod;
+        for (int r0 = 0; r0 < M; r0 += lora_chunk_) {
+            const int sub = std::min(lora_chunk_, M - r0);
+            const uint8_t *xp = (const uint8_t *)x + size_t(r0) * size_t(m.in) * 2;
+            const void *xsrc = xp;
+            if (f32) {
+                const size_t n = size_t(sub) * size_t(m.in);
+                kb2f_.group_size(256);
+                kb2f_.arg_ptr(0, (void *)xp);
+                kb2f_.arg_ptr(1, lora_x_f32_.p);
+                kb2f_.arg_u32(2, (uint32_t)n);
+                launch(*card, kb2f_, (uint32_t)((n + 255) / 256));
+                submit_wait(*card);
+                xsrc = lora_x_f32_.p;
+            }
+            gemm_.run_plain((void *)xsrc, (void *)A, lora_hidden_.p, sub, m.in, m.rank, adt,
+                    adt, cdt_h, 1);
+            ta += gemm_.last_ms();
+            tsa += gemm_.last_setup_ms();
+            gemm_.run_plain(lora_hidden_.p, (void *)B, lora_delta_.p, sub, m.rank, m.out_rows,
+                    adt, adt, 0, 1);
+            tb += gemm_.last_ms();
+            tsb += gemm_.last_setup_ms();
+            ++nsub;
+            uint8_t *base_row = (uint8_t *)base + size_t(r0) * size_t(base_stride) * be;
+            Kernel &k = base_bf16 ? klora_add_bf16_ : klora_add_f32_;
+            k.group_size(256);
+            k.arg_ptr(0, base_row);
+            k.arg_ptr(1, lora_delta_.p);
+            k.arg_f32(2, scale);
+            k.arg_u32(3, (uint32_t)sub);
+            k.arg_u32(4, (uint32_t)m.out_rows);
+            k.arg_u32(5, (uint32_t)base_stride);
+            k.arg_u32(6, (uint32_t)m.out_begin);
+            k.arg_u32(7, (uint32_t)m.out_rows);
+            const double te0 = now_ms();
+            launch(*card, k, (uint32_t)((size_t(sub) * size_t(m.out_rows) + 8 * 255) /
+                                               (8 * 256)));
+            submit_wait(*card);
+            te += now_ms() - te0;
+        }
+    }
+    if (trace)
+        logf("[c%d] lora kind=%s M=%d mod=%d sub=%d A=%.2f B=%.2f epi=%.2f setupA=%.2f "
+             "setupB=%.2f wall=%.2f ms",
+                c, h3_lora_kind_name(kind), M, nmod, nsub, ta, tb, te, tsa, tsb,
+                now_ms() - t_apply0);
 }
 
 void CardRun::copy_to_cache(size_t off, const void *src, size_t bytes) {
@@ -332,8 +359,8 @@ void CardRun::warm_cache() {
     bool pinned = !getenv("RT_NO_WARM_PIN") && stage_.warm_buffers(pbuf[0], pbuf[1], pbytes);
     Buf tmp[2];
     if (!pinned && !getenv("RT_NO_WARM_PIN")) {
-        // No fetch ring (e.g. --overlap-fetch, a pinned reservoir, or a ring
-        // that could not be allocated): use a small private double buffer.
+        // No fetch ring (a pinned reservoir, or a ring that could not be allocated):
+        // use a small private double buffer.
         const size_t want = 32ull << 20;
         if (tmp[0].try_host_alloc(*sh->z, want, "warm_stage") &&
             tmp[1].try_host_alloc(*sh->z, want, "warm_stage")) {
@@ -473,59 +500,6 @@ void CardRun::cast(void *dst_bf16, const void *src_f32, size_t nvalues) {
     launch(*card, kcast_, (uint32_t)((nvalues + 8 * 255) / (8 * 256)));
 }
 
-// ---------------------------------------------------------------------------
-// layer
-// ---------------------------------------------------------------------------
-// Issue the fetch of layer `l` into scratch buffer `buf` on the copy-only
-// queue.  Returns immediately; `wait_prefetch()` waits for it.  This is the
-// first (and only) overlap in v1.x: the next layer's weights stream while the
-// current layer computes, so the fetch disappears from the critical path.
-void CardRun::prefetch_into(int l, int buf) {
-    const Shapes &S = s();
-    const WLayout &L = sh->w->layout;
-    const uint8_t *src = sh->w->layer(l % sh->w->resident);
-    uint8_t *dst = (buf ? w_scratch2_ : w_scratch_).as<uint8_t>();
-    size_t cache_off = size_t(l % sh->w->resident) * L.cache_per_layer;
-    struct T { size_t off, bytes, cached; };
-    T ts[5] = {{L.off_qkv, S.w_qkv, L.cached_qkv},
-               {L.off_out, S.w_out, L.cached_out},
-               {L.off_ff, S.w_ff, L.cached_ff},
-               {L.off_down, S.w_down, L.cached_down},
-               {L.off_adaln, S.w_adaln, L.cached_adaln}};
-    copy2_reset(*card);
-    size_t fetched = 0;
-    for (auto &t : ts) {
-        if (t.cached && !cache_.empty()) {
-            // cache reads are device-local; route them through the same list
-            const size_t PIECE = 2ull << 30;
-            size_t off = cache_off, bytes = t.cached;
-            uint8_t *d = dst + t.off;
-            while (bytes) {
-                size_t piece = off / PIECE, within = off % PIECE;
-                size_t n = std::min(bytes, PIECE - within);
-                copy2_d2d(*card, d, cache_[piece].as<uint8_t>() + within, n);
-                off += n; d += n; bytes -= n;
-            }
-        }
-        if (t.bytes > t.cached) {
-            copy2_h2d(*card, dst + t.off + t.cached, src + t.off + t.cached, t.bytes - t.cached);
-            fetched += t.bytes - t.cached;
-        }
-        cache_off += t.cached;
-    }
-    cnt.w_bytes += fetched;
-    submit_async2(*card);
-    prefetch_pending_ = true;
-}
-
-void CardRun::wait_prefetch() {
-    if (!prefetch_pending_) return;
-    double t0 = now_ms();
-    wait2(*card);
-    cnt.fetch_ms += now_ms() - t0;
-    prefetch_pending_ = false;
-}
-
 void CardRun::fetch_weights(int l) {
     const Shapes &S = s();
     const WLayout &L = sh->w->layout;
@@ -564,66 +538,8 @@ void CardRun::fetch_weights(int l) {
     dbgbf("w_scratch", dst, 4096);
 }
 
-// norm1/norm2 + adaLN modulate: dst = rmsnorm(src) * a[which] + b[which]
-void CardRun::norm_ada(Buf &dst, Buf &src, int which) {
-    const Shapes &S = s();
-    const int tpc = S.tpc[c];
-    const float *ada = ada_.as<float>();
-    const bool msa = which == 0;
-    double t0 = now_ms();
-    krms_.group_size(256);
-    krms_.arg_ptr(0, src.p);
-    krms_.arg_ptr(1, (void *)(ada + (msa ? 0 : 3) * S.d));
-    krms_.arg_ptr(2, (void *)(ada + (msa ? 1 : 4) * S.d));
-    krms_.arg_ptr(3, dst.p);
-    krms_.arg_i32(4, S.d);
-    krms_.arg_f32(5, 1e-6f);
-    launch(*card, krms_, (uint32_t)tpc);
-    sync_after("norm_ada", t0);
-    cnt.norm_ms += now_ms() - t0;
-}
-
-// gated residual: dst_res = dst_res + gate[which] * delta, in place
-void CardRun::res_gate(Buf &dst_res, Buf &delta, int which) {
-    const Shapes &S = s();
-    const size_t n = size_t(S.tpc[c]) * S.d;
-    const float *ada = ada_.as<float>();
-    double t0 = now_ms();
-    kres_.group_size(256);
-    kres_.arg_ptr(0, dst_res.p);
-    kres_.arg_ptr(1, delta.p);
-    kres_.arg_ptr(2, (void *)(ada + (which == 0 ? 2 : 5) * S.d));
-    kres_.arg_ptr(3, dst_res.p);
-    kres_.arg_i32(4, S.d);
-    launch(*card, kres_, (uint32_t)((n / 8 + 255) / 256));
-    sync_after("res_gate", t0);
-    cnt.res_ms += now_ms() - t0;
-}
-
-// QK-RMSNorm + 3-axis RoPE on the raw QKV output, before pack_a2a() swizzles it.
-// Every card applies it to its own token rows with the global position, so the
-// planes are identical to a P=1 run (checked with --dump-planes).
-void CardRun::qk_norm_rope() {
-    const Shapes &S = s();
-    const int tpc = S.tpc[c], dh = S.dh;
-    double t0 = now_ms();
-    kqkr_.group_size(32);
-    kqkr_.arg_ptr(0, qkv_.p);
-    kqkr_.arg_ptr(1, qkw_.p);
-    kqkr_.arg_ptr(2, rope_c_.p);
-    kqkr_.arg_ptr(3, rope_s_.p);
-    kqkr_.arg_i32(4, S.qkv_n);
-    kqkr_.arg_i32(5, S.di);
-    kqkr_.arg_i32(6, dh);
-    kqkr_.arg_i32(7, h3_rope_dim_);
-    kqkr_.arg_i32(8, S.t0[c]);
-    kqkr_.arg_i32(9, S.H);
-    kqkr_.arg_f32(10, 1e-5f);
-    launch(*card, kqkr_, (uint32_t)tpc, (uint32_t)(2 * S.H));
-    sync_after("qk_rope", t0);
-    cnt.qk_ms += now_ms() - t0;
-}
-
+// QKV projection over the supplied normed rows.  The real path applies
+// QK-RMSNorm + 3-axis RoPE afterwards via real_qk_rope().
 void CardRun::gemm_qkv(void *in) {
     if (getenv("RT_TRACE")) logf("[c%d] gemm_qkv start", c);
     const Shapes &S = s();
@@ -649,6 +565,9 @@ void CardRun::gemm_qkv(void *in) {
         // to drain before the next chunk starts (deferring it reads chunk 5's
         // data - measured, not a theory)
         submit_wait(*card);
+        lora_apply(lora_refiner_ ? H3LoraTargetKind::RefinerQKV : H3LoraTargetKind::BlockQKV,
+                (const uint8_t *)in + size_t(row) * S.d * 2, m,
+                (uint8_t *)qkv_.p + size_t(row) * S.qkv_n * 2, S.qkv_n, true);
         double tw = now_ms();
         cnt.qkv_ms += tw - tc;
         if (row == 0) {
@@ -663,8 +582,6 @@ void CardRun::gemm_qkv(void *in) {
     if (real_)
         real_qk_rope(rd->cur_layer, &rope_c_, &rope_s_,
                 rd->qkw_lay.as<float>() + size_t(rd->cur_layer) * 2 * S.dh, S.t0[c]);
-    else if (h3_)
-        qk_norm_rope();
     (void)t0;
 }
 
@@ -1092,7 +1009,6 @@ void CardRun::attention(int pad_keys, int blocks_in, int tiles_in) {
     (void)split;
     sync_after("attn", t0);
     cnt.attn_ms += now_ms() - t0;
-    if (cfg().dump_inter) dump_o(cfg().out);
 }
 
 // Send one head's O-plane slices to every other card.  Same copies as the
@@ -1168,8 +1084,6 @@ void CardRun::a2a_o() {
     kunshard_.arg_i32(4, S.dh);
     launch(*card, kunshard_, (uint32_t)((S.di / 8 + 127) / 128), (uint32_t)tpc);
     sync_after("h2d_o", t1);
-    if (cfg().dump_inter)
-        dump_bf16(fmt("%s/otok_c%d.bin", cfg().out.c_str(), c), o_tok_.p, size_t(tpc) * S.di * 2);
     cnt.h2do_ms += now_ms() - t1;
     dbgbf("o_tok", o_tok_.p, 4096);
 }
@@ -1185,14 +1099,15 @@ void CardRun::out_proj() {
     if (!gemm_dst_bf16()) cast(y_.p, out_c_.p, size_t(tpc) * S.d);
     double t2 = now_ms();
     submit_wait(*card);
+    lora_apply(lora_refiner_ ? H3LoraTargetKind::RefinerAttnOut
+                             : H3LoraTargetKind::BlockAttnOut,
+            o_tok_.p, tpc, y_.p, S.d, true);
     double t3 = now_ms();
     sh->trace.add("out", t1, t3);
     if (getenv("RT_DEBUG_GEMM"))
         logf("[c%d] out: gemm %.2f, cast-append %.2f, submit+wait %.2f", c, t1 - t0, t2 - t1, t3 - t2);
     cnt.out_ms += t3 - t0;
     dbgbf("out_y", y_.p, 4096);
-    if (cfg().dump_inter)
-        dump_bf16(fmt("%s/outy_c%d.bin", cfg().out.c_str(), c), y_.p, size_t(tpc) * S.d * 2);
 }
 
 void CardRun::ffn(void *in, void *out, int nrows) {
@@ -1208,6 +1123,10 @@ void CardRun::ffn(void *in, void *out, int nrows) {
         int m = std::min(chunk, nrows - row);
         gemm_.run((uint8_t *)in + size_t(row) * S.d * 2, (void *)wo, ff_c_.p, m, S.d, S.ff_n, -1,
                 real_ ? sh->real_w->hrep[2] : 0);
+        lora_apply(lora_refiner_ ? H3LoraTargetKind::RefinerMLPFC1
+                                 : H3LoraTargetKind::BlockMLPFC1,
+                (const uint8_t *)in + size_t(row) * S.d * 2, m, ff_c_.p, S.ff_n,
+                gemm_dst_bf16());
         double t1 = now_ms();
         if (getenv("RT_DEBUG_GEMM"))
             logf("[c%d] ff gate/up M=%d: %.2f ms", c, m, gemm_.last_ms());
@@ -1235,159 +1154,13 @@ void CardRun::ffn(void *in, void *out, int nrows) {
             cast((uint8_t *)out + size_t(row) * S.d * 2, down_c_.p, size_t(m) * S.d);
         // down_c_ is reused by the next chunk's gate/up output
         sync_after("down", t2);
+        lora_apply(lora_refiner_ ? H3LoraTargetKind::RefinerMLPFC2
+                                 : H3LoraTargetKind::BlockMLPFC2,
+                silu_.p, m, (uint8_t *)out + size_t(row) * S.d * 2, S.d, true);
         if (row == 0) {
             if (!gemm_dst_bf16()) dbgf32("down_c", down_c_.p, 4096);
             dbgbf("ffn_y", y_.p, 4096);
         }
     }
     cnt.ffn_ms += now_ms() - t0;
-    if (cfg().dump_inter)
-        dump_bf16(fmt("%s/ffny_c%d.bin", cfg().out.c_str(), c), out, size_t(nrows) * S.d * 2);
-}
-
-void CardRun::layer(int l) {
-    double t0 = now_ms();
-    if (!cfg().overlap_fetch) fetch_weights(l);
-    // H3 block, first half: t = rmsnorm(x)*(1+scale_msa)+shift_msa, then QKV on t.
-    // The normed tensor goes to o_tok_, which is free until unshard_o() later.
-    if (h3_) {
-        norm_ada(o_tok_, x_, 0);
-        gemm_qkv(o_tok_.p);
-    } else {
-        gemm_qkv();
-    }
-    if (cfg().overlap_fetch && getenv("RT_PREFETCH_AFTER_QKV")) prefetch_into(l + 1, 1 - w_buf_);
-    if (cfg().overlap_fetch && !getenv("RT_PREFETCH_AFTER_QKV")) prefetch_into(l + 1, 1 - w_buf_);
-    pack_a2a();
-    d2h_qkv(l);
-    double tw = now_ms();
-    sh->bar_qkv->wait(s().P);
-    cnt.wait_ms += now_ms() - tw;
-    sh->trace.add("wait_qkv", tw, now_ms());
-    h2d_qkv(l);
-    // Refill the pinned ring for layer l+1 now: buffer (l+1)&1 has been free
-    // since this layer's fetch, and attention is the one long phase with no
-    // host traffic, so the CPU copy does not steal bandwidth from the GPU's
-    // d2h/h2d copies (measured: issuing it right after the fetch costs
-    // +10 ms qkv and +8 ms h2d, and gives the 8-layer point 501 ms instead of
-    // 476 ms).
-    if (stage_.enabled()) stage_.request(l + 1);
-    attention();
-    a2a_o();
-    out_proj();                       // y_ = attn_out
-    if (h3_) {
-        // x = x + gate_msa * attn_out, then t = rmsnorm(x)*(1+scale_mlp)+shift_mlp
-        res_gate(x_, y_, 0);
-        norm_ada(o_tok_, x_, 1);
-        ffn(o_tok_.p, o_tok_.p);      // in place: each chunk's A is read before
-                                      // its own down output overwrites it
-        // h = h + gate_mlp*ffn_out, in place on x_ (the post-attention state);
-        // the swap at the end of the layer makes it the next layer's input
-        res_gate(x_, o_tok_, 1);
-    } else {
-        ffn();
-    }
-    if (cfg().overlap_fetch) {
-        wait_prefetch();
-        w_buf_ ^= 1;
-    }
-    // The classic path writes its output into y_ (out_proj -> ffn), so the swap
-    // makes x_ the layer output.  The H3-block path keeps the residual stream in
-    // x_ and must NOT swap: swapping moved the result into y_ while
-    // download_output() (and the next layer) read x_, which silently fed the
-    // next layer the previous attention output.  Found while writing the
-    // real-input path; the P=1 vs P=3 comparison cannot see it because both
-    // sides do it.
-    if (!h3_) std::swap(x_, y_);
-    cnt.layers++;
-    cnt.total_ms += now_ms() - t0;
-    (void)l;
-}
-
-// dump the Q/K/V planes (one file per global head) for the A2A cross-check
-void CardRun::dump_bf16(const std::string &path, const void *dev, size_t bytes) {
-    Buf tb;
-    tb.host_alloc(*sh->z, bytes, "dump");
-    copy_d2h(*card, tb.p, dev, bytes);
-    submit_wait(*card);
-    FILE *f = std::fopen(path.c_str(), "wb");
-    if (!f) die("cannot write %s", path.c_str());
-    std::fwrite(tb.p, 1, bytes, f);
-    std::fclose(f);
-}
-
-void CardRun::dump_planes(const std::string &dir, const char *tag) {
-    const Shapes &S = s();
-    if (std::string(tag) == "planes")
-        dump_bf16(fmt("%s/qkv_c%d.bin", dir.c_str(), c), qkv_.p, size_t(S.tpc[c]) * S.qkv_n * 2);
-    if (getenv("RT_TRACE")) logf("[c%d] dump_planes %s start", c, tag);
-    for (int hl = 0; hl < S.heads_c[c]; ++hl) {
-        int h = S.head_of[c][hl];
-        std::string base = fmt("%s/%s_c%d_h%02d.bin", dir.c_str(), tag, c, h);
-        FILE *f = std::fopen(base.c_str(), "wb");
-        if (!f) die("cannot write %s", base.c_str());
-        Buf tb;
-        tb.host_alloc(*sh->z, S.q_plane + 2 * S.kv_plane, "dump");
-        copy_d2h(*card, tb.p, q_planes_.as<uint8_t>() + size_t(hl) * S.q_plane, S.q_plane);
-        copy_d2h(*card, tb.as<uint8_t>() + S.q_plane,
-                k_planes_.as<uint8_t>() + size_t(hl) * S.kv_plane, S.kv_plane);
-        copy_d2h(*card, tb.as<uint8_t>() + S.q_plane + S.kv_plane,
-                v_planes_.as<uint8_t>() + size_t(hl) * S.kv_plane, S.kv_plane);
-        submit_wait(*card);
-        std::fwrite(tb.p, 1, tb.bytes, f);
-        std::fclose(f);
-        if (getenv("RT_TRACE")) logf("[c%d] dump_planes %s head %d ok", c, tag, h);
-    }
-}
-
-void CardRun::dump_o(const std::string &dir) {
-    const Shapes &S = s();
-    for (int hl = 0; hl < S.heads_c[c]; ++hl) {
-        int h = S.head_of[c][hl];
-        std::string base = fmt("%s/o_c%d_h%02d.bin", dir.c_str(), c, h);
-        FILE *f = std::fopen(base.c_str(), "wb");
-        if (!f) die("cannot write %s", base.c_str());
-        Buf tb;
-        tb.host_alloc(*sh->z, S.o_plane, "dump");
-        copy_d2h(*card, tb.p, o_planes_.as<uint8_t>() + size_t(hl) * S.o_plane, S.o_plane);
-        submit_wait(*card);
-        std::fwrite(tb.p, 1, S.o_plane, f);
-        std::fclose(f);
-    }
-}
-
-void CardRun::upload_input() {
-    const Shapes &S = s();
-    const int tpc = S.tpc[c];
-    std::vector<uint16_t> h(size_t(tpc) * S.d);
-    for (int t = 0; t < tpc; ++t) {
-        Rng rng(uint64_t(cfg().seed) * 1000003u + uint64_t(S.t0[c] + t));
-        for (int k = 0; k < S.d; ++k)
-            h[size_t(t) * S.d + k] =
-                f32_to_bf16((0.5f + rng.uni() * 0.5f) * float(cfg().input_scale));
-    }
-    if (getenv("RT_TRACE")) logf("[c%d] upload_input ready %.1f MB", c, h.size() * 2 / 1e6);
-    copy_h2d(*card, x_.p, h.data(), h.size() * 2);
-    submit_wait(*card);
-    if (getenv("RT_TRACE")) logf("[c%d] upload_input done", c);
-    dbgbf("input_x", x_.p, 4096);
-}
-
-void CardRun::download_output(std::vector<uint16_t> &out) {
-    const Shapes &S = s();
-    const int tpc = S.tpc[c];
-    out.resize(size_t(tpc) * S.d);
-    copy_d2h(*card, out.data(), x_.p, out.size() * 2);
-    submit_wait(*card);
-}
-
-void CardRun::run(int steps, int layers, int warmup) {
-    if (cfg().overlap_fetch) {
-        prefetch_into(0, 0);
-        wait_prefetch();
-    }
-    for (int w = 0; w < warmup; ++w) layer(w);
-    cnt = Counters{};
-    for (int st = 0; st < steps; ++st)
-        for (int l = 0; l < layers; ++l) layer(l);
 }

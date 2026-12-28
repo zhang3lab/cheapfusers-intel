@@ -58,12 +58,12 @@ constexpr int kRatio = 16;                               // spatial compression
 constexpr int kLatFrames = 57;                           // 57 latents -> 192 frames
 constexpr int kLatH = 48, kLatW = 84;                    // this case: 768x1344 px
 
-// Packed rows [58 frames][1008 patches][96] -> z [24][57][48][84] (denormalised).
-// Frame 0 of the file is the conditioning keyframe and is dropped.
-// `lat_frames` generated latent frames; `skip_first` drops a leading
-// conditioning frame (I2VA/fl2va stores one in front of the generated frame).
+// Packed rows [skip_first+lat_frames][(H/2)(W/2) patches][96] ->
+// z [24][lat_frames][H][W] (denormalised).  `latent_h/latent_w` default to the
+// 768x1344 case; the decoder passes the target's own latent geometry.
+// `skip_first` drops a leading conditioning frame (a legacy fixture layout).
 void unpatchify(const float *rows96, float *z, int lat_frames = kLatFrames,
-                int skip_first = 1);
+                int skip_first = 1, int latent_h = kLatH, int latent_w = kLatW);
 
 // Device copy of a host image, split into chunks: a single zeMemAllocDevice of
 // the 4.84 GB f16 image fails on A750 (the per-allocation limit is ~3.5 GiB).
@@ -124,10 +124,11 @@ struct Runner {
     // Use images built once by the caller (the M4 driver uploads the same host
     // images to every card instead of rebuilding 4.84 GB per runner).
     bool init(Ze &z, Card &c, Gemm &g, const VaeWeights &weights, const char *bins, std::string &err);
-    // `z` = the whole denormalised latent video [24][57][48][84] (see unpatchify);
-    // the tile is latent rows th0..th0+15, cols tw0..tw0+15, clips clip0..clip0+n-1.
+    // `z` = the whole denormalised latent video [24][lat_frames][latent_h][latent_w]
+    // (see unpatchify); the tile is latent rows th0..th0+15, cols tw0..tw0+15,
+    // clips clip0..clip0+n-1.  Tile geometry is always 16x16 latent cells.
     void set_z(const float *z, int th0, int tw0, int clip0, int nclips_,
-               int lat_frames = kLatFrames);
+               int lat_frames = kLatFrames, int latent_h = kLatH, int latent_w = kLatW);
     // Create the GEMM primitives for both pass shapes (oneDNN JITs them lazily).
     void warmup();
     void block(int b);

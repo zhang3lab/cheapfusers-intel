@@ -7,6 +7,19 @@
 **状态**：已实现并验证（2 步、部分包、完整 97-slot AdaLN 包、schedule
 mismatch）。默认行为（不提供包）不变。
 
+> **2026-12-25 更新（TODO_19）**：新包格式为 v2（magic `CINFBAW2` /
+> `CINFBAA2`），header 增加 variant、composition、共享 `model_tag` 和每包
+> `generation_tag`，并在旁边写 `<pkg>.manifest.json`。`--model-variant` 解决
+> FL2VA/Ref2VA 同 metadata 签名碰撞；**v1 包格式已退役**，v1 magic 会被明确
+> 拒绝，FL2VA 的 active 包已按 v2 重新生成（新 tag 见 TODO_19 §8.4）。详见
+> [`TODO_19_package_generation_tags.md`](TODO_19_package_generation_tags.md)。
+> **2026-12-25 wait 调查**：当时 card3 的 PCIe 上游只训练到 x1 Gen3
+> （~0.7 GB/s vs 其他三卡 ~10 GB/s），4-card 运行的 A2A barrier wait 主要是
+> 等 card3；旧 19.2 s 与快卡临界路径一致。**04:07 复查已恢复**：root port
+> 回到 x16 Gen3，copy_bench card3 9.71/10.76 GB/s，4-card T2VA 1-step
+> 19.2 s、Ref2VA 1-step 38.6 s。详见
+> [`RESEARCH_a2a_wait.md`](RESEARCH_a2a_wait.md)。
+
 ## 1. CLI / 行为
 
 新增：
@@ -16,6 +29,8 @@ mismatch）。默认行为（不提供包）不变。
 --adaln-pkg PATH        # 读预计算 cinfba-12 AdaLN cache
 --dump-weight-pkg PATH  # 生成权重包（在 reservoir 建好之后）
 --dump-adaln-pkg PATH   # 生成 AdaLN 包（在 cinfba compress/GPU encode 之后）
+--model-variant auto|fl2va|ref2va  # v2: 解析/校验 checkpoint partition（TODO_19）
+--pkg-info PATH         # v2: 不加载 checkpoint，查看 header/manifest 身份
 ```
 
 - 提供 `--weight-pkg`：跳过 `scan_hrep` 和 `real_reservoir`，把包 mmap 成只读
@@ -35,13 +50,17 @@ mismatch）。默认行为（不提供包）不变。
 
 ## 2. 包格式
 
-两个文件都是 4096 B header + 数据；little-endian，magic/version 校验。
+两个文件都是 4096 B header + 数据；little-endian，magic/version 校验。当前只有
+v2（magic `CINFBAW2` / `CINFBAA2`，见 TODO_19）；下面几何字段沿用 v1 的描述，
+v2 额外包含 `PkgIdentity`，并对 checkpoint 签名/模型变体做更严格校验。v1
+magic 会被明确拒绝，不再有兼容读取路径。
 
 **权重包**（`pkg_t2va_w.cinfba`）：
 
-- header: `CINFBAW1`, version, header_bytes, `d`, `layers`, `resident`,
+- header: `CINFBAW2`, version=2, header_bytes, `d`, `layers`, `resident`,
   `hrep[5]`, `weight_scale`, `w_qkv/w_out/w_ff/w_down/w_adaln/w_layer/w_total`,
-  `data_bytes`, `model_sig`.
+  `data_bytes`, `PkgIdentity`（含 variant/composition/model_sig/model_tag/
+  generation_tag/payload_sha256）.
 - 数据：`resident * w_layer` 字节的 cinfba scheme-B reservoir。
 - 加载使用 `mmap(PROT_READ, MAP_SHARED)` 直接作为 `Reservoir.host`（`Buf` 新增
   `MAP` kind，析构 `munmap`），不拷贝到 26.9 GiB 匿名内存；文件页是 clean page
@@ -49,17 +68,18 @@ mismatch）。默认行为（不提供包）不变。
 
 **AdaLN 包**（`pkg_t2va_a.cinfba` / `pkg_t2va_a49.cinfba`）：
 
-- header: `CINFBAA1`, version, `d`, `layers`, `slots`, `nesc`, `ts_count`,
-  `rec_words/side_words/hrow_bytes`, `rec/side/hrow/ts` offsets, `model_sig`.
+- header: `CINFBAA2`, version=2, `d`, `layers`, `slots`, `nesc`, `ts_count`,
+  `rec_words/side_words/hrow_bytes`, `rec/side/hrow/ts` offsets, `PkgIdentity`.
 - 数据：cinfba-12 `rec`（3×u32/8 values）、`side`（4×u32/escape）、`hrow`
   （1 B/row）、`ts`（f32/slot）。
 - 加载读进 `RealAdaLN` 的 `rec/side/hrow/ts`，`cinfba=true`、`tab` 为空；
   `pre.find()` 和现有 host/GPU decode 路径不变。
 
 **模型签名**：`RealWeights::model_signature()` 对 checkpoint 的 shard basename/
-size 和所有 tensor 的 name/dtype/shape/nbytes 做 FNV-1a。它绑定的是 checkpoint
-的 metadata，不是 61 GiB 权重内容的哈希；换权重（即使 shape/shard size 相同）
-需要重新生成包。包几何、H、weight_scale、resident 也逐一校验。
+size、所有 tensor 的 name/dtype/shape/nbytes，以及 variant 做 FNV-1a。它绑定
+的是 checkpoint 的 metadata，不是 61 GiB 权重内容的哈希；换权重（即使
+shape/shard size 相同）需要重新生成包。包几何、H、weight_scale、resident 也逐一
+校验。
 
 ## 3. 实现位置
 
